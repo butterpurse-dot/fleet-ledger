@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# ledger-hook: zero-token Claude Code hooks for the open-ask ledger.
+# Plain shell, no model: SessionStart loads only the short open list (e.g. "2 open: A-12, B-7"),
+# UserPromptSubmit logs the owner's ask, and Stop/SessionEnd blocks closing while any item lacks proof.
+#
+# A hook bug must never stop a session: this script always exits 0.
+# Board-unreachable behaviour per event:
+#   SessionStart     hook-start prints the cached open line with "(board unreachable, cache HH:MMZ)".
+#   UserPromptSubmit log is local only (never touches the board), then a detached sync is attempted.
+#   Stop             stop-check is local only (never touches the board), so it still blocks.
+#   SessionEnd       session-end is local only; the detached sync is best effort.
+set -u
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LEDGER=${LEDGER_BIN:-}
+if [ -z "$LEDGER" ]; then
+  # ~/bin/ledger first: a session keeps the plugin folder it started with, so it would run an old copy for days
+  # after an update; ~/bin/ledger is the current one on every host. Where it is a shell wrapper, it is
+  # run by its own first line, never through python3.
+  if [ -x "$HOME/bin/ledger" ]; then
+    LEDGER="$HOME/bin/ledger"
+  else
+    LEDGER="$SCRIPT_DIR/ledger"
+  fi
+fi
+# In the cloud plugin there is no site file and no board: the hook does nothing, silently.
+has_site() {
+  [ -n "${LEDGER_SITE:-}" ] && [ -e "$LEDGER_SITE" ] && return 0
+  [ -e "${HOME:-}/.config/ledger/site.json" ] && return 0
+  for b in "${BOARD_BIN:-}" "${HOME:-}/bin/board" "$SCRIPT_DIR/board"; do
+    [ -n "$b" ] && [ -e "$(dirname "$b")/ledger-site.json" ] && return 0
+  done
+  return 1
+}
+has_board() {
+  [ -n "${BOARD_BIN:-}" ] && [ -x "$BOARD_BIN" ] && return 0
+  [ -x "${HOME:-}/bin/board" ] && return 0
+  command -v board >/dev/null 2>&1
+}
+if ! has_site && ! has_board; then
+  exit 0
+fi
+in=$(timeout 2 cat)
+if [ ! -x "$LEDGER" ]; then
+  exit 0
+fi
+case "${1:-}" in
+  SessionStart)
+    printf '%s' "$in" | timeout 6 "$LEDGER" hook-start
+    setsid timeout 60 "$LEDGER" sync </dev/null >/dev/null 2>&1 &
+    ;;
+  UserPromptSubmit)
+    printf '%s' "$in" | timeout 4 "$LEDGER" log >/dev/null 2>&1
+    setsid timeout 60 "$LEDGER" sync </dev/null >/dev/null 2>&1 &
+    ;;
+  Stop)
+    # refresh in the background, so an ask closed on another host stops blocking this one.
+    setsid timeout 60 "$LEDGER" sync </dev/null >/dev/null 2>&1 &
+    out=$(printf '%s' "$in" | timeout 4 "$LEDGER" stop-check)
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      [ -n "$out" ] && printf '%s\n' "$out"
+    else
+      L=${LEDGER_STATE:-$HOME/.local/state/ledger}
+      mkdir -p "$L" 2>/dev/null
+      if [ "$rc" -eq 124 ]; then kind=hook-timeout; else kind=hook-error; fi
+      ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      printf '{"ts":"%s","kind":"%s","event":"Stop"}\n' "$ts" "$kind" >>"$L/flags.jsonl" 2>/dev/null
+    fi
+    ;;
+  SessionEnd)
+    printf '%s' "$in" | timeout 4 "$LEDGER" session-end >/dev/null 2>&1
+    setsid timeout 60 "$LEDGER" sync </dev/null >/dev/null 2>&1 &
+    ;;
+esac
+exit 0

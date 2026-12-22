@@ -1,0 +1,823 @@
+#!/usr/bin/env python3
+"""fleet-queue: an encrypted line between cloud machines and the home fleet, over ntfy.sh.
+
+In the cloud (FLEET_QUEUE_KEY set, ntfy.sh in the allowed domains):
+  fleet-queue check
+  fleet-queue send ask     --project alpha --source cmsg_.. --asked 2026-01-01T00:00:00Z --text "the owner's exact words"
+  fleet-queue send ticket  --project alpha --kind defect --title ".." --text ".."
+  fleet-queue send comment --ticket alpha#143 --text ".."
+  fleet-queue send result  --ticket alpha#143 --commit SHA --suite NAME --passed 10 --failed 0 --text ".."
+  fleet-queue send proof   --ask A-141 --proof alpha#143        a note on the ask with the ticket or full commit id; home closes it
+  fleet-queue read [--ticket alpha#143 | --ticket beta | --ticket alpha/asks]   one ticket, a project's open ones, or what the owner still waits for
+The projects it carries come from the site file (see `queue` there). A write-only project takes asks, tickets and results, and is never read.
+`send` prints the id the home side filed. Exit 3: no answer in time; run the same command again with the printed --id, it is filed once.
+When ntfy refuses or no answer comes, the same entry goes, just as sealed, over the private GitHub repo it is run in: one commit with nothing
+but the entry on a branch fleet-queue/up/.., the answer on fleet-queue/down/...
+Everything arrives as a note from an unverified cloud session. It cannot close, approve, start or change anything.
+
+At home:  fleet-queue key-ask          prints a one-time public key
+          fleet-queue key-take SEALED  stores the passphrase the cloud sealed with `key-seal PUBLIC` on every machine, without showing it
+          fleet-queue serve            the service; one machine serves at a time, the next takes over
+"""
+import argparse
+import base64
+import contextlib
+import datetime
+import hashlib
+import http.client
+import importlib.machinery
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+import zlib
+
+URL = os.environ.get("FLEET_QUEUE_URL", "https://ntfy.sh").rstrip("/")
+KEY_FILE = os.path.expanduser(os.environ.get("FLEET_QUEUE_KEYFILE", "~/.config/fleet/queue.key"))
+PULL_KEY = KEY_FILE + ".pull"  # the one-time private key of key-ask
+STATE = os.path.expanduser(os.environ.get("FLEET_QUEUE_STATE", "~/.local/state/fleet-queue"))
+def site_file():
+    """$LEDGER_SITE, else ~/.config/ledger/site.json, else ledger-site.json beside this file."""
+    path = os.path.expanduser(os.environ.get("LEDGER_SITE") or "~/.config/ledger/site.json")
+    beside = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ledger-site.json")
+    if not os.environ.get("LEDGER_SITE") and not os.path.exists(path) and os.path.exists(beside):
+        path = beside
+    return path
+
+
+def read_json(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+SITE = read_json(site_file())
+SITE = SITE if isinstance(SITE, dict) else {}
+
+
+def queue():
+    """The `queue` part of the site file; in the cloud FLEET_QUEUE_SITE (JSON), else queue-site.json beside this file."""
+    if isinstance(SITE.get("queue"), dict):
+        return SITE["queue"]
+    raw = os.environ.get("FLEET_QUEUE_SITE")
+    if raw:
+        try:
+            q = json.loads(raw)
+        except ValueError:
+            sys.exit("fleet-queue: FLEET_QUEUE_SITE is not JSON")
+        if not isinstance(q, dict):
+            sys.exit("fleet-queue: FLEET_QUEUE_SITE is not a JSON object")
+        return q
+    q = read_json(os.path.join(os.path.dirname(os.path.realpath(__file__)), "queue-site.json"))
+    return q if isinstance(q, dict) else {}
+
+
+QUEUE = queue()
+# The machines that hold a board login, first one first: each serves only while none before it does. A key-only machine has no board login.
+HOSTS = os.environ.get("FLEET_QUEUE_HOSTS", " ".join(QUEUE.get("hosts") or ())).split()
+KEY_ONLY = os.environ.get("FLEET_QUEUE_KEY_ONLY", " ".join(QUEUE.get("key_only") or ())).split()
+# The repos the GitHub route may use. A paused project is not listed.
+REPOS = os.environ.get("FLEET_QUEUE_REPOS", " ".join(QUEUE.get("repos") or ())).split()
+GIT = os.environ.get("FLEET_QUEUE_GIT", "https://github.com")
+GIT_HOSTS = os.environ.get("FLEET_QUEUE_GIT_HOSTS", " ".join(QUEUE.get("git_hosts") or ())).split()  # the machines with a GitHub login
+GIT_EVERY = float(os.environ.get("FLEET_QUEUE_GIT_EVERY", "60"))
+UP, DOWN = "fleet-queue/up/", "fleet-queue/down/"
+PROJECTS = tuple(QUEUE.get("projects") or ())
+# A write-only project is never read: its tickets can hold private data, so the cloud only sends there.
+WRITE_ONLY = tuple(QUEUE.get("write_only") or ())
+READABLE = tuple(p for p in QUEUE.get("readable") or () if p in PROJECTS and p not in WRITE_ONLY)  # a slip in the file opens nothing
+MAIN = os.environ.get("FLEET_QUEUE_MAIN") or QUEUE.get("main") or SITE.get("main") or "main"
+# The ask prefix of each project that can be read or answered; a write-only project's prefix is not accepted.
+PREFIX = {p: x for p, x in (QUEUE.get("projects_prefix") or SITE.get("projects") or {}).items()
+          if p in PROJECTS and p not in WRITE_ONLY}
+MAX_BODY = 4096        # ntfy turns anything longer into an attachment
+MAX_TEXT = 12000       # after unpacking
+MAX_AGE = 13 * 3600    # ntfy keeps a message 12 h; older is a replay
+PER_DAY = 50           # answers a day per machine; ntfy.sh limits the messages a day per address, so keep the sum of the machines well below that
+FRESH = 900            # a sender waits 90 s; what is older gets no answer until it asks again, so a takeover does not repeat old answers
+MIN_KEY = 20
+
+TEXT = r"(?s).{1,%d}" % MAX_TEXT
+PROJECT = "|".join(map(re.escape, PROJECTS)) or "(?!)"
+TICKET = r"(%s)#[1-9][0-9]{0,5}"
+ASK = r"(%s)-[1-9][0-9]{0,5}" % ("|".join(map(re.escape, PREFIX.values())) or "(?!)")
+LINE = r"[^\x00-\x1f\x7f-\x9f\u2028\u2029]{1,%d}"
+TIME = r"20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+COUNT = r"[0-9]{1,6}"
+FIELDS = {  # type -> field -> pattern the whole value must match
+    "ask": {"project": PROJECT, "source": r"cmsg_[A-Za-z0-9]{10,80}", "asked": TIME, "text": TEXT},
+    "ticket": {"project": PROJECT, "kind": "story|defect", "title": LINE % 150, "text": TEXT},
+    "comment": {"ticket": TICKET % ("|".join(map(re.escape, (p for p in PROJECTS if p not in WRITE_ONLY))) or "(?!)"), "text": TEXT},
+    "result": {"ticket": TICKET % PROJECT, "commit": r"[0-9a-f]{40}", "suite": LINE % 80, "passed": COUNT, "failed": COUNT, "text": TEXT},
+    "proof": {"ask": ASK, "proof": r"[0-9a-f]{40}|" + TICKET % PROJECT},
+    "read": {"ticket": r"((%s)(#[1-9][0-9]{0,5}|/asks)?)?" % ("|".join(map(re.escape, READABLE)) or "(?!)")},
+}
+COMMON = {"id": r"[0-9a-f]{32}", "from": r"[A-Za-z0-9_.-]{1,60}", "at": COUNT.replace("6", "12"), "type": "|".join(FIELDS), "dir": "up"}
+
+
+class Refused(Exception):
+    """The entry can never be filed; the sender is told why."""
+
+
+class Later(Exception):
+    """The board or this host cannot take it now; it is kept and tried again."""
+
+
+# ---- key and channel ------------------------------------------------------
+
+def passphrase():
+    key = os.environ.get("FLEET_QUEUE_KEY", "")
+    if not key:
+        try:
+            with open(KEY_FILE) as fh:
+                key = fh.read()
+        except OSError:
+            sys.exit("fleet-queue: no key. In the cloud: set FLEET_QUEUE_KEY. At home: see key-ask.")
+    key = key.strip()
+    if len(key) < MIN_KEY:
+        sys.exit("fleet-queue: the passphrase is shorter than %d characters" % MIN_KEY)
+    return key
+
+
+class Line:
+    """The two topics and the cipher, all derived from the passphrase. ntfy sees random names and sealed text."""
+
+    def __init__(self, key):
+        from cryptography.fernet import Fernet
+        raw = hashlib.scrypt(key.encode("utf-8"), salt=b"fleet-queue/1", n=2 ** 15, r=8, p=1, maxmem=2 ** 26, dklen=84)
+        self.box = Fernet(base64.urlsafe_b64encode(raw[:32]))
+        self.up, self.down = "fq" + raw[32:56].hex(), "fq" + raw[56:80].hex()
+        self.mark = raw[80:].hex()  # the same on both sides when the passphrase is the same
+
+    def seal(self, entry):
+        return self.box.encrypt(zlib.compress(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 9))
+
+    def open(self, text):
+        """The entry, or None for anything not sealed with this key."""
+        try:
+            unzip = zlib.decompressobj()
+            entry = json.loads(unzip.decompress(self.box.decrypt(text.encode("ascii")), 8 * MAX_TEXT).decode("utf-8"))
+        except Exception:  # whatever it is, it is no entry (json gives up on deep nesting with a RecursionError)
+            return None
+        return entry if isinstance(entry, dict) else None
+
+
+@contextlib.contextmanager
+def web():
+    """A connection cut in the middle of a chunk is an http.client error, not an OSError; here it is one like any other."""
+    try:
+        yield
+    except http.client.HTTPException as exc:
+        raise ConnectionError(type(exc).__name__)
+
+
+def publish(topic, body):
+    if len(body) > MAX_BODY:
+        raise Refused("too long: %d bytes sealed, %d fit. Shorten the text or split it" % (len(body), MAX_BODY))
+    with web(), urllib.request.urlopen(urllib.request.Request("%s/%s" % (URL, topic), data=body, method="POST"), timeout=20) as r:
+        r.read()
+
+
+def listen(topic, since, stream, timeout):
+    """Yield ntfy's events; also its keepalives, so the caller can do its rounds."""
+    with web(), urllib.request.urlopen("%s/%s/json?since=%s%s" % (URL, topic, since, "" if stream else "&poll=1"), timeout=timeout) as r:
+        for raw in r:
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                yield event
+
+
+def git(where, *args, data=None):
+    """git's output. What git says on an error is not shown: it can hold the address with a login in it."""
+    who = {"GIT_%s_%s" % (a, b): "fleet-queue" + c for a in ("AUTHOR", "COMMITTER") for b, c in (("NAME", ""), ("EMAIL", "@localhost"))}
+    try:
+        out = subprocess.run(["git", "-C", where, *args], input=data, capture_output=True, text=True, timeout=60,
+                             env=dict(os.environ, GIT_TERMINAL_PROMPT="0", **who))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ConnectionError("git %s: %s" % (args[0], type(exc).__name__))
+    if out.returncode:
+        raise ConnectionError("git %s: exit %d" % (args[0], out.returncode))
+    return out.stdout
+
+
+def put(where, remote, branch, sealed):
+    """A new branch with one commit: no parent, no file, the sealed entry as its message. Never forced."""
+    if len(sealed) > MAX_BODY:
+        raise Refused("too long: %d bytes sealed, %d fit. Shorten the text or split it" % (len(sealed), MAX_BODY))
+    commit = git(where, "commit-tree", git(where, "mktree", data="").strip(), data=sealed.decode("ascii")).strip()
+    git(where, "push", "-q", remote, "%s:refs/heads/%s" % (commit, branch))
+
+
+def get(where, remote, branch, *how):
+    """The sealed text of one branch, by a ref of its own that goes again; the clone's FETCH_HEAD and other refs stay as they are."""
+    ref = "refs/fleet-queue/%s" % uuid.uuid4().hex
+    git(where, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", *how, remote, "+refs/heads/%s:%s" % (branch, ref))
+    try:
+        return git(where, "log", "-1", "--format=%B", ref).strip() if int(git(where, "cat-file", "-s", ref)) <= 2 * MAX_BODY else ""
+    finally:
+        git(where, "update-ref", "-d", ref)
+
+
+# ---- entries --------------------------------------------------------------
+
+def check(entry, now):
+    """Raise Refused unless every field is known, present and matches in full."""
+    kind = entry.get("type")
+    want = dict(COMMON, **FIELDS.get(kind if isinstance(kind, str) else "", {}))
+    if set(entry) != set(want):
+        raise Refused("fields must be exactly: %s" % ", ".join(sorted(want)))
+    for name, pattern in want.items():
+        if not isinstance(entry[name], str) or not re.fullmatch(pattern, entry[name]):
+            raise Refused("bad %s" % name)
+        if "\0" in entry[name] or any("\ud800" <= c <= "\udfff" for c in entry[name]):
+            raise Refused("%s holds a character no tool takes" % name)
+    if not -600 <= now - int(entry["at"]) <= MAX_AGE:
+        raise Refused("too old, or its clock is wrong")
+
+
+def quote(text):
+    """No line of cloud text can stand at the start of a line, where the board tools read `status:`, `review:` or `AC .. PASS`."""
+    clean = "".join(c if c == "\n" or c.isprintable() else " " for c in text)
+    return "\n".join("> " + ln for ln in clean.split("\n"))
+
+
+def cut(text, n):
+    return text if len(text) <= n else text[:n].rstrip() + "\n[cut]"
+
+
+def note(e):
+    head = "From a cloud session (%s) through fleet-queue. Not checked, not an approval. queue-id: %s" % (e["from"], e["id"])
+    if e["type"] == "result":
+        head += "\nReported test result: suite %s at %s: %s passed, %s failed" % (e["suite"], e["commit"], e["passed"], e["failed"])
+    return head + "\n" + quote(e["text"])
+
+
+def tool(*args):
+    """Run one of the board tools; its own words stay in this host's journal."""
+    env = dict(os.environ, BOARD_PROJECT=MAIN)  # signed by the main project, so the lead sees it as somebody else's note
+    try:
+        r = subprocess.run(list(args), capture_output=True, text=True, timeout=120, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Later(type(exc).__name__)
+    if r.returncode != 0:
+        print("fleet-queue: %s failed: %s" % (os.path.basename(args[0]), r.stderr.strip()[-300:]), flush=True)
+        raise Later("the board tool failed")
+    return r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+
+
+def bin_path(name):
+    return os.path.join(os.environ.get("FLEET_QUEUE_BIN") or os.path.expanduser("~/bin"), name)
+
+
+class Board:
+    """Reads the board with its own module; writes only through the board and ledger commands."""
+
+    def __init__(self):
+        self.mod = importlib.machinery.SourceFileLoader("board", bin_path("board")).load_module()
+
+    def get(self, project, path):
+        try:
+            return self.mod.api("GET", "/repos/%s/%s/%s" % (self.mod.ORG, project, path), token=self.mod.read_token(project))
+        except self.mod.APIError as exc:
+            if exc.code == 404:
+                raise Refused("no such ticket")
+            raise Later("the board does not answer")
+        except (SystemExit, OSError, ValueError):
+            raise Later("the board does not answer")
+
+    def answers(self):
+        try:
+            return self.mod.api("GET", "/repos/%s/%s/labels?limit=1" % (self.mod.ORG, (PROJECTS or (MAIN,))[0]), token=self.mod.read_token(MAIN)) is not None
+        except (Exception, SystemExit):
+            return False
+
+    def filed(self, e):
+        """The ticket that already holds this entry, so a second delivery, a restart or the standby never files it twice."""
+        if "ticket" in e:
+            project, number = e["ticket"].split("#")
+            self.get(project, "issues/" + number)
+            rows = self.get(project, "issues/%s/comments?limit=100" % number)
+            return e["ticket"] if any("queue-id: " + e["id"] in (c.get("body") or "") for c in rows or []) else None
+        for page in range(1, 41):  # newest first, back to before the entry was written
+            rows = self.get(e["project"], "issues?type=issues&state=all&sort=newest&limit=50&page=%d" % page) or []
+            for i in rows:
+                if "queue-id: " + e["id"] in (i.get("body") or ""):
+                    return "%s#%d" % (e["project"], i["number"])
+            if len(rows) < 50 or datetime.datetime.fromisoformat(rows[-1]["created_at"].replace("Z", "+00:00")).timestamp() < int(e["at"]) - 600:
+                return None
+        raise Later("too many tickets to look through")
+
+    def read(self, ref):
+        if "#" not in ref:
+            if not READABLE:
+                raise Refused("no project here may be read")
+            ref, _, asks = (ref or READABLE[0]).partition("/")
+            rows = self.get(ref, "issues?type=issues&state=open&limit=50" + ("&labels=ledger/ask" if asks else "")) or []
+            cut_at_50 = len(rows) == 50
+            rows = [i for i in rows if is_ask(i) or not asks]  # the board ignores a label it does not know
+            lines = ["%s#%d [%s] %s" % (ref, i["number"], ",".join(
+                sorted(l["name"][7:] for l in i.get("labels") or [] if l["name"].startswith("status/"))), i["title"][:110]) for i in rows]
+            if cut_at_50:
+                lines.append("[only the first 50]")
+            return "\n".join(lines)
+        project, number = ref.split("#")
+        issue = self.get(project, "issues/" + number)
+        rows = self.get(project, "issues/%s/comments?limit=100" % number) or []
+        return "\n\n".join(["%s [%s] %s" % (ref, issue["state"], issue["title"]), cut(issue.get("body") or "", 3000)] +
+                           ["(%s) %s" % (c.get("created_at"), cut(c.get("body") or "", 800)) for c in rows[-4:]])
+
+
+def is_ask(issue):
+    return "ledger/ask" in [l["name"] for l in issue.get("labels") or []]
+
+
+def ask_project(ask):
+    """The project whose prefix starts this ask id; the longest prefix wins."""
+    for project, prefix in sorted(PREFIX.items(), key=lambda kv: -len(kv[1])):
+        if ask.startswith(prefix + "-"):
+            return project
+    raise Refused("bad ask")
+
+
+def file_entry(board, e):
+    """Put a checked entry on the board. Returns the reference the sender gets."""
+    if e["type"] == "ask":  # the ledger files one message id once
+        return tool(bin_path("ledger"), "add", "--project", e["project"], "--source", e["source"], "--asked", e["asked"], "--",
+                    "%s\n\n[passed on by a cloud session (%s) through fleet-queue %s; the wording is not checked against the chat]"
+                    % (e["text"], e["from"], e["id"]))
+    if e["type"] == "proof":  # a note, and only on an open ask: `ledger close` could close it with nobody at home having looked
+        project = ask_project(e["ask"])
+        number = e["ask"].rsplit("-", 1)[1]
+        ref = "%s#%s" % (project, number)
+        issue = board.get(project, "issues/" + number)
+        if issue.get("state") != "open" or not is_ask(issue):
+            raise Refused("%s is no open ask" % e["ask"])
+        if board.filed(dict(e, ticket=ref)):  # a second delivery, a restart or the standby files no second note
+            return "noted on %s, still open" % e["ask"]
+        tool(bin_path("board"), "update", "--", ref, note(dict(e, text="proof offered: " + e["proof"])))
+        return "noted on %s, still open" % e["ask"]
+    known = board.filed(e)
+    if known:
+        return known
+    if e["type"] == "ticket":
+        return tool(bin_path("board"), "new", "--type", e["kind"], "--status", "todo", "--title", "[cloud] " + e["title"],
+                    "--payload", note(e), "--", e["project"])
+    return tool(bin_path("board"), "update", "--", e["ticket"], note(e))
+
+
+# ---- the home side --------------------------------------------------------
+
+class Server:
+    def __init__(self, line, board, now=time.time):
+        self.line, self.board, self.now = line, board, now
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        self.path = os.path.join(STATE, "state.json")
+        self.s = {"since": int(now()) - 12 * 3600, "done": {}, "waiting": {}, "day": "", "sent": 0, "foreign": 0, "down": {}}
+        self.box, self.bad, self.cleared, self.mailed, self.trouble = os.path.join(STATE, "git"), {}, 0, 0, None
+        try:
+            with open(self.path) as fh:
+                self.s.update(json.load(fh))
+        except FileNotFoundError:
+            pass
+
+    def save(self):
+        tmp = self.path + ".new"
+        with open(tmp, "w") as fh:
+            json.dump(self.s, fh)
+        os.replace(tmp, self.path)
+
+    def answer(self, eid, body, at, repo=None):
+        """One sealed answer on the route the entry came by, on ntfy at most PER_DAY a day. A lost one is sent again when the sender repeats its id."""
+        if self.now() - at > FRESH:
+            return
+        if repo:
+            self.s["down"][DOWN + eid] = [repo, int(self.now())]
+            self.save()
+            return self.post(eid, body, lambda sealed: (os.path.isdir(self.box) or self.new_box(), put(self.box, repo, DOWN + eid, sealed)))
+        day = time.strftime("%Y-%m-%d", time.gmtime(self.now()))
+        if self.s["day"] != day:
+            self.s.update(day=day, sent=0)
+        if self.s["sent"] >= PER_DAY:
+            print("fleet-queue: ALERT %d answers today, no more until 00:00 UTC" % PER_DAY, flush=True)
+            return
+        self.s["sent"] += 1
+        self.post(eid, body, lambda sealed: publish(self.line.down, sealed))
+
+    def post(self, eid, body, way):
+        packet = dict(body, id=eid, dir="down", at=str(int(self.now())))
+        sealed = self.line.seal(packet)
+        while len(sealed) > MAX_BODY and len(packet.get("text", "")) > 200:  # a long ticket: its start, marked as cut
+            packet["text"] = packet["text"][:int(len(packet["text"]) * 0.8)].rstrip() + "\n[cut]"
+            sealed = self.line.seal(packet)
+        try:
+            way(sealed)
+        except (OSError, Refused) as exc:
+            print("fleet-queue: answer %s not sent: %s" % (eid[:8], getattr(exc, "code", None) or exc), flush=True)
+
+    def mail(self):
+        """The second route: the entries on GitHub. One machine reads them, the next one when that one stopped."""
+        if me() not in GIT_HOSTS or self.now() - self.mailed < GIT_EVERY:
+            return
+        self.mailed = self.now()
+        before = GIT_HOSTS[:GIT_HOSTS.index(me())]
+        if before and another_serves(before, "alive-git"):
+            self.mailed += 240  # a standby looks every 5 minutes
+            return
+        try:
+            trouble = self.letters(before)
+        except OSError as exc:  # no local git folder, a full disk: this route waits, the service goes on
+            trouble = "%s: %s" % (type(exc).__name__, exc)
+        if trouble != self.trouble:
+            print("fleet-queue: GitHub route: %s" % (trouble or "works"), flush=True)
+            self.trouble = trouble
+
+    def letters(self, before):
+        trouble, works = None, False
+        self.new_box()
+        if self.now() - self.cleared > 3600:  # an hour of GitHub trouble strands no good letter
+            self.bad, self.cleared = {}, self.now()
+        for repo in ("%s/%s.git" % (GIT, r) for r in REPOS):
+            try:
+                rows = [row.split("\t") for row in git(self.box, "ls-remote", repo, "refs/heads/%s*" % UP).splitlines()]
+                works = True
+            except ConnectionError as exc:  # one repo out of reach stops no other
+                trouble, rows = str(exc), []
+            ours = re.escape("refs/heads/" + UP) + r"[0-9a-f]{32}\.[0-9]{1,12}"
+            for sha, ref in list({x[0]: x for x in rows if re.fullmatch(ours, x[1]) and self.bad.get(x[0], 0) < 5}.values())[:50]:  # one name of each commit
+                try:
+                    self.letter(repo, sha, ref[len("refs/heads/"):])
+                except Exception as exc:  # nor does one branch, whatever is in it; it is tried five times
+                    self.bad[sha] = self.bad.get(sha, 0) + 1
+                    self.new_box()
+                    print("fleet-queue: %s: %s" % (ref[-46:], exc if isinstance(exc, ConnectionError) else type(exc).__name__), flush=True)
+        if before:  # a standby has no rounds of its own while ntfy refuses: what it took here it also finishes here
+            for eid in list(self.s["waiting"]):
+                self.work(eid)
+        for branch, (repo, at) in list(self.s["down"].items()):
+            if self.now() - at > 86400:
+                with contextlib.suppress(ConnectionError):
+                    if git(self.box, "ls-remote", repo, "refs/heads/" + branch):
+                        git(self.box, "push", "-q", repo, "--delete", branch)
+                    del self.s["down"][branch]
+        if works and self.board.answers():
+            self.alive("alive-git")
+        return trouble
+
+    def new_box(self):
+        """The local git folder holds nothing worth keeping: a new one each round leaves no lock of a git that was killed, and never grows."""
+        shutil.rmtree(self.box, ignore_errors=True)
+        git(STATE, "init", "-q", "--bare", self.box)
+
+    def letter(self, repo, sha, branch):
+        text = get(self.box, repo, branch, "--depth=1")
+        e = self.line.open(text) or {}
+        self.take({"event": "message", "id": sha, "time": self.now(), "message": text}, repo)
+        eid = e.get("id") if isinstance(e.get("id"), str) else ""
+        if eid in self.s["done"]:
+            git(self.box, "push", "-q", repo, "--delete", branch)  # answered; the sender asks again with a new branch
+        elif eid not in self.s["waiting"]:
+            self.bad[sha] = 5  # not ours: left alone
+
+    def alive(self, name):
+        with open(os.path.join(STATE, name), "w") as fh:
+            fh.write("%d\n" % self.now())
+
+    def take(self, event, repo=None):
+        """One event, from ntfy or, with its repo, from GitHub. Nothing is filed on a bad entry; nothing good is dropped."""
+        if event.get("event") != "message":
+            return  # ntfy's `open` and keepalives carry the time of now: they must not move `since` past what is still to come
+        at = int(event.get("time") or 0)
+        if not repo:
+            self.s["since"] = max(self.s["since"], at)  # ntfy's clock only: what waits there must still be fetched
+        e = self.line.open(str(event.get("message") or ""))
+        if e is None or e.get("dir") != "up":
+            self.s["foreign"] += 1  # not ours: no answer, so nobody can make this host talk
+            return
+        eid = e.get("id")
+        if not isinstance(eid, str) or not re.fullmatch(COMMON["id"], eid):
+            return
+        if eid in self.s["waiting"]:
+            self.s["waiting"][eid][2:] = [max(at, self.s["waiting"][eid][2]), repo]  # the sender is back and listens again, on this route
+            return
+        if eid in self.s["done"]:
+            # The same message seen again after a reconnect stays silent; a new message with this id is the sender asking again.
+            if event.get("id") not in self.s["done"][eid][2]:
+                self.s["done"][eid][2].append(event.get("id"))
+                self.save()  # a restart must not answer this message again
+                self.answer(eid, self.s["done"][eid][1], at, repo)
+            return
+        try:
+            check(e, self.now())
+        except Refused as exc:
+            self.finish(eid, {"ok": "no", "text": str(exc)}, e, event.get("id"), at, repo)
+            return
+        self.s["waiting"][eid] = [e, event.get("id"), at, repo]
+        self.save()  # on disk before the work starts
+        self.work(eid)
+
+    def finish(self, eid, body, e, seen, at, repo=None):
+        if body["ok"] == "no":
+            with open(os.path.join(STATE, "refused.jsonl"), "a") as fh:
+                fh.write(json.dumps({"why": body["text"], "entry": {k: v if isinstance(v, str) else type(v).__name__ for k, v in e.items()}}) + "\n")
+            print("fleet-queue: refused %s: %s" % (eid[:8], body["text"]), flush=True)
+        self.s["waiting"].pop(eid, None)
+        if eid not in self.s["done"]:
+            keep = body if e.get("type") != "read" else {"ok": "no", "text": "already answered; read again with a new id"}
+            self.s["done"][eid] = [int(self.now()), keep, [seen]]
+        self.save()
+        self.answer(eid, body, at, repo)
+
+    def work(self, eid):
+        e, seen, at, repo = (self.s["waiting"][eid] + [None])[:4]
+        try:
+            if e["type"] == "read":
+                body = {"ok": "yes", "text": self.board.read(e["ticket"])}
+            else:
+                body = {"ok": "yes", "text": file_entry(self.board, e)}
+        except Refused as exc:
+            body = {"ok": "no", "text": str(exc)}
+        except Exception as exc:  # Later, or anything unforeseen: one entry never stops the others
+            print("fleet-queue: %s waits: %s %s" % (eid[:8], type(exc).__name__, exc if isinstance(exc, Later) else ""), flush=True)
+            if self.now() - int(e["at"]) <= 7 * 86400:
+                return
+            body = {"ok": "no", "text": "not filed in 7 days: %s" % exc}
+        self.finish(eid, body, e, seen, at, repo)
+
+    def rounds(self, online=True):
+        """What waits is tried again, old ids are forgotten, and the standby sees that this host serves."""
+        for eid in list(self.s["waiting"]):
+            self.work(eid)
+        old = self.now() - 2 * MAX_AGE
+        self.s["done"] = {k: v for k, v in self.s["done"].items() if v[0] > old}
+        self.save()
+        if online and self.board.answers():  # without ntfy or the board this host serves nobody: the next one takes over
+            self.alive("alive")
+
+    def once(self):
+        for event in listen(self.line.up, self.s["since"], False, 30):
+            self.take(event)
+        self.rounds()
+
+    def stream(self):
+        last = 0
+        for event in listen(self.line.up, self.s["since"], True, 120):  # ntfy sends a keepalive every 45 s
+            self.take(event)
+            if self.now() - last >= 60:
+                stop_if_updated()
+                last = self.now()
+                self.rounds()
+                self.mail()
+
+
+def me():
+    """This machine's name in the fleet, from ~/.config/fleet/self."""
+    try:
+        with open(os.path.expanduser(os.environ.get("FLEET_SELF_FILE", "~/.config/fleet/self"))) as fh:
+            return fh.read().strip()
+    except OSError:
+        return socket.gethostname().split(".")[0]
+
+
+def versions():
+    return [os.stat(f).st_mtime_ns if os.path.exists(f) else 0 for f in (__file__, bin_path("board"), site_file())]
+
+
+STARTED = []  # what serve() began with; the cloud has no board tool and never looks
+
+
+def stop_if_updated():
+    """An update replaces this file, the board tool or the site file: leave, and systemd starts the new code."""
+    if STARTED and versions() != STARTED:
+        sys.exit("fleet-queue: a new version is installed, starting again")
+
+
+def another_serves(before, name="alive"):
+    """True while a machine before this one served in the last 10 minutes, as its own file says."""
+    for host in before:
+        try:
+            r = subprocess.run([os.environ.get("FLEET_QUEUE_SSH", "ssh"), "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host,
+                                "cat .local/state/fleet-queue/" + name], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0 and r.stdout.strip().isdigit() and time.time() - int(r.stdout) < 600:
+            return True
+    return False
+
+
+def serve():
+    if me() not in HOSTS:
+        sys.exit("fleet-queue: %s is not one of the collecting machines (%s)" % (me(), " ".join(HOSTS)))
+    STARTED[:] = versions()
+    before = HOSTS[:HOSTS.index(me())]
+    standby = bool(before)
+    server, pause = Server(Line(passphrase()), Board()), 5
+    print("fleet-queue: serving, key mark %s%s" % (server.line.mark, ", standby" if standby else ""), flush=True)
+    while True:
+        stop_if_updated()
+        try:
+            if not standby:
+                server.stream()
+            elif not another_serves(before):
+                server.once()
+            pause = 5
+        except urllib.error.HTTPError as exc:
+            pause = 900 if exc.code == 429 else 300  # refused: ask rarely, never hammer
+            print("fleet-queue: ntfy answers %d, next try in %d s" % (exc.code, pause), flush=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            pause = min(pause * 2, 300)
+            print("fleet-queue: %s, next try in %d s" % (type(exc).__name__, pause), flush=True)
+        end = time.time() + (int(os.environ.get("FLEET_QUEUE_STANDBY_WAIT", "300")) if standby else pause)
+        while True:  # a long pause of ntfy is no pause for GitHub
+            if not standby:
+                server.rounds(online=False)
+            server.mail()
+            if time.time() >= end:
+                break
+            time.sleep(max(0, min(GIT_EVERY, end - time.time())))
+
+
+def rsa_tools():
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    return serialization, rsa, padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=b"fleet-queue/passphrase")
+
+
+def key_ask():
+    """Home: a one-time key pair. The cloud reads its public half from the private GitHub repo, where no chat can swap it; the private
+    half never leaves this machine."""
+    ser, rsa, _ = rsa_tools()
+    pair = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    fd = os.open(PULL_KEY + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(pair.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
+    os.replace(PULL_KEY + ".new", PULL_KEY)
+    public = base64.b64encode(pair.public_key().public_bytes(ser.Encoding.DER, ser.PublicFormat.SubjectPublicKeyInfo)).decode("ascii")
+    with open(KEY_FILE + ".pub", "w") as fh:  # rules-publish takes it to the private repo
+        fh.write(public + "\n")
+    print(public)
+    return 0
+
+
+def key_seal(public):
+    """Cloud: FLEET_QUEUE_KEY sealed to that public key, good for one day. Only the holder of the private half can read it."""
+    ser, _, pad = rsa_tools()
+    packet = json.dumps([int(time.time()) + 86400, passphrase()]).encode("utf-8")
+    if len(packet) > 318:
+        sys.exit("fleet-queue: the passphrase is too long, 250 characters at most")
+    print(base64.b64encode(ser.load_der_public_key(base64.b64decode(public)).encrypt(packet, pad)).decode("ascii"))
+    return 0
+
+
+def key_take(sealed):
+    """Home: open the sealed passphrase, put it on every machine over the fleet's ssh, check each one, and drop the one-time key."""
+    ser, _, pad = rsa_tools()
+    try:
+        with open(PULL_KEY, "rb") as fh:
+            until, key = json.loads(ser.load_pem_private_key(fh.read(), None).decrypt(base64.b64decode(sealed), pad))
+    except OSError:
+        sys.exit("fleet-queue: no one-time key here, start with key-ask")
+    except Exception as exc:  # the text of a crypto error could carry parts of what it read
+        sys.exit("fleet-queue: this was not sealed to the current one-time key (%s)" % type(exc).__name__)
+    if time.time() > until or len(key.strip()) < MIN_KEY:
+        sys.exit("fleet-queue: too old, or the passphrase is shorter than %d characters. Nothing was stored." % MIN_KEY)
+    mark, bad = Line(key.strip()).mark, []
+    script = ("umask 077; mkdir -p ~/.config/fleet && cat > ~/.config/fleet/queue.key.new && mv ~/.config/fleet/queue.key.new "
+              "~/.config/fleet/queue.key && ~/bin/fleet-queue mark && { ! systemctl --user -q is-enabled fleet-queue.service 2>/dev/null "
+              "|| systemctl --user restart fleet-queue.service; }")
+    for name in HOSTS + KEY_ONLY:  # through standard input: never in a command line or a log
+        cmd = ["bash", "-c", script] if name == me() else [os.environ.get("FLEET_QUEUE_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", name, script]
+        r = subprocess.run(cmd, input=key.strip() + "\n", capture_output=True, text=True, timeout=60)
+        ok = r.returncode == 0 and r.stdout.strip() == mark
+        print("%s: %s" % (name, "holds the passphrase, mark %s" % mark if ok else "FAILED"))
+        bad += [] if ok else [name]
+    if bad:
+        print("The one-time key stays until every machine has it: run this again when %s is up." % ", ".join(bad))
+        return 1
+    os.remove(PULL_KEY)
+    os.remove(KEY_FILE + ".pub")
+    return 0
+
+
+# ---- the cloud side -------------------------------------------------------
+
+def send(args):
+    line, eid = Line(passphrase()), args.id or uuid.uuid4().hex
+    kind = "read" if args.cmd == "read" else args.type
+    e = {"id": eid, "dir": "up", "type": kind, "at": str(int(time.time())),
+         "from": getattr(args, "sender", None) or os.environ.get("CLAUDE_CODE_REMOTE_SESSION_ID", "cloud")[:60]}
+    for name in FIELDS[kind]:
+        value = getattr(args, name, None)
+        if value is None and name != "ticket":
+            sys.exit("fleet-queue: %s needs --%s" % (kind, name))
+        e[name] = value or ""
+    if e.get("text") == "-":
+        e["text"] = sys.stdin.read()
+    try:
+        check(e, time.time())
+        start = int(time.time()) - 5
+        publish(line.up, line.seal(e))
+    except Refused as exc:
+        sys.exit("fleet-queue: not sent: %s" % exc)
+    except OSError as exc:
+        print("fleet-queue: ntfy answers %s" % (getattr(exc, "code", None) or getattr(exc, "reason", exc)), file=sys.stderr)
+        return by_git(line, e, args.wait)
+    end = time.time() + args.wait
+    while time.time() < end:
+        try:
+            for event in listen(line.down, start, True, max(5, end - time.time())):
+                a = line.open(str(event.get("message") or "")) if event.get("event") == "message" else None
+                if a and a.get("dir") == "down" and a.get("id") == eid:
+                    return say(a)
+                if time.time() > end:
+                    break
+        except urllib.error.HTTPError as exc:  # refused: asking again at once would only make it worse
+            print("fleet-queue: ntfy answers %d" % exc.code, file=sys.stderr)
+            break
+        except OSError:
+            pass
+        time.sleep(2)
+    return by_git(line, e, args.wait)
+
+
+def say(answer):
+    print(answer.get("text", ""))
+    return 0 if answer.get("ok") == "yes" else 1
+
+
+def by_git(line, e, wait):
+    """The same entry over GitHub; its id keeps it from being filed twice. Home looks once a minute, so this waits up to 4 minutes."""
+    if e["type"] == "read":
+        e["id"] = uuid.uuid4().hex  # an answer to a read is not kept at home; this is a new one
+    try:
+        if not REPOS or not re.search(r"[/:](%s)(\.git)?/?$" % "|".join(map(re.escape, REPOS)), git(".", "remote", "get-url", "origin").strip()):
+            raise ConnectionError("origin is none of the projects' repos")
+        put(".", "origin", "%s%s.%d" % (UP, e["id"], time.time()), line.seal(e))
+        print("fleet-queue: sent over GitHub, waiting", file=sys.stderr)
+        end = time.time() + max(wait, float(os.environ.get("FLEET_QUEUE_GIT_WAIT", "240")))
+        while time.time() < end:
+            try:
+                a = line.open(get(".", "origin", DOWN + e["id"])) or {}
+            except ConnectionError:  # not there yet
+                a = {}
+            if a.get("dir") == "down" and a.get("id") == e["id"]:
+                return say(a)
+            time.sleep(min(10, max(0.2, (end - time.time()) / 10)))
+    except (ConnectionError, Refused) as exc:
+        print("fleet-queue: not sent over GitHub: %s" % exc, file=sys.stderr)
+    print("fleet-queue: no answer, so it is NOT known to be filed. Run the same command again with --id %s" % e["id"], file=sys.stderr)
+    return 3
+
+
+def main():
+    p = argparse.ArgumentParser(prog="fleet-queue", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("key-ask")
+    sub.add_parser("key-seal").add_argument("text", help="what key-ask printed")
+    sub.add_parser("key-take").add_argument("text", help="what key-seal printed")
+    sub.add_parser("mark")
+    sub.add_parser("check")
+    sub.add_parser("serve")
+    out = sub.add_parser("send")
+    out.add_argument("type", choices=[k for k in FIELDS if k != "read"])
+    for name in ("project", "source", "asked", "kind", "title", "commit", "suite", "passed", "failed", "ask", "proof"):
+        out.add_argument("--" + name)
+    out.add_argument("--text", help="the text, or - to read it from standard input")
+    for q in (out, sub.add_parser("read")):
+        q.add_argument("--ticket")
+        q.add_argument("--from", dest="sender")
+        q.add_argument("--id")
+        q.add_argument("--wait", type=int, default=90)
+    args = p.parse_args()
+    if args.cmd == "key-ask":
+        return key_ask()
+    if args.cmd in ("key-seal", "key-take"):
+        return (key_seal if args.cmd == "key-seal" else key_take)(args.text)
+    if args.cmd == "mark":
+        print(Line(passphrase()).mark)
+        return 0
+    if args.cmd == "serve":
+        return serve()
+    if args.cmd in ("send", "read") and not PROJECTS:
+        sys.exit("fleet-queue: it knows no project: put queue-site.json beside this file, or set FLEET_QUEUE_SITE")
+    if args.cmd == "check":
+        line = Line(passphrase())
+        with urllib.request.urlopen(URL + "/v1/health", timeout=20) as r:
+            print("key mark %s, ntfy answers %d" % (line.mark, r.status))
+        return 0
+    return send(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

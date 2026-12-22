@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""board: the local Forgejo fleet board CLI.
+
+Tickets are issues in fleet/<project>; the issue body carries the schema
+(from/to/type/status/due/payload) and the labels mirror it. Standard library only.
+"""
+import subprocess
+import argparse
+import datetime
+import json
+import os
+import re
+import socket
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def load_site():
+    """Read $LEDGER_SITE, else ~/.config/ledger/site.json, else ledger-site.json beside this file; exit 2 when it is unusable."""
+    path = os.path.expanduser(os.environ.get("LEDGER_SITE") or "~/.config/ledger/site.json")
+    beside = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ledger-site.json")
+    if not os.environ.get("LEDGER_SITE") and not os.path.exists(path) and os.path.exists(beside):
+        path = beside
+    try:
+        with open(path) as fh:
+            site = json.load(fh)
+    except (OSError, ValueError):
+        site = None
+    if not isinstance(site, dict):
+        sys.stderr.write("board: no JSON object in site file %s\n" % path)
+        sys.exit(2)
+    for key in ("board_url", "org", "projects", "main", "pointer_only", "primary", "home_hosts", "private_dirs"):
+        if key not in site:
+            sys.stderr.write("board: site file %s has no %s\n" % (path, key))
+            sys.exit(2)
+    return site
+
+
+SITE = load_site()
+DEFAULT_URL = SITE["board_url"]
+DEFAULT_CFG = "~/.config/forgejo"
+ORG = SITE["org"]
+PROJECTS = list(SITE["projects"])
+TYPES = ["story", "defect", "task", "handoff", "question", "review"]
+STATUSES = ["todo", "ready", "doing", "review", "blocked-owner", "merged", "deployed", "done"]
+PRIOS = ["p0", "p1", "p2"]
+INBOX_ORDER = ["doing", "blocked-owner", "ready", "review", "todo", "merged", "deployed"]
+
+
+class APIError(Exception):
+    def __init__(self, code, path):
+        self.code = code
+        self.path = path
+
+
+def base_url():
+    return os.environ.get("BOARD_URL", DEFAULT_URL).rstrip("/")
+
+
+def cfg_dir():
+    return os.path.expanduser(os.environ.get("BOARD_CFG", DEFAULT_CFG))
+
+
+def state_dir():
+    return os.path.expanduser(os.environ.get("BOARD_STATE", "~/.local/state/board"))
+
+
+def err(msg):
+    sys.stderr.write(msg + "\n")
+
+
+def die(msg, code=2):
+    err(msg)
+    sys.exit(code)
+
+
+def resolve_me():
+    """BOARD_PROJECT, else the first board-projects.tsv row whose regex matches cwd."""
+    forced = os.environ.get("BOARD_PROJECT")
+    if forced:
+        return forced
+    cwd = os.getcwd()
+    mapfile = os.path.expanduser(os.environ.get("BOARD_MAP", "~/.config/fleet/board-projects.tsv"))
+    try:
+        with open(mapfile) as fh:
+            for raw in fh:
+                line = raw.rstrip("\n")
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                if "\t" not in line:
+                    continue
+                rx, project = line.split("\t", 1)
+                project = project.strip()
+                if re.search(rx, cwd):
+                    return project
+    except FileNotFoundError:
+        pass
+    die("board: no project for %s; set BOARD_PROJECT" % cwd, 2)
+
+
+def read_env_value(path, key):
+    """Read one unquoted environment value using the token loader's parsing."""
+    try:
+        with open(path) as fh:
+            for line in fh:
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return None
+
+
+def read_token(me):
+    """Read the project's lead token without exposing its contents."""
+    token = read_env_value(os.path.join(cfg_dir(), "lead-%s.env" % me), "FORGEJO_TOKEN")
+    if token is not None:
+        return token
+    die("board: no token for %s" % me, 2)
+
+
+def done_identity(args, me):
+    """Load the closing identity and token from the same selected credential file."""
+    name = "merge-judge" if args.as_reviewer else "lead-" + me
+    path = os.path.join(cfg_dir(), name + ".env")
+    args.acting_login = read_env_value(path, "FORGEJO_USER") or ""
+    token = read_env_value(path, "FORGEJO_TOKEN")
+    if token is None:
+        die("board: no token for %s" % name, 2)
+    return token
+
+
+def read_reviewers(path=None):
+    """Read allowed reviewer logins, failing closed on unreadable or empty configuration."""
+    path = os.path.expanduser(path or os.environ.get("BOARD_REVIEWERS") or "~/.config/fleet/reviewers.conf")
+    try:
+        with open(path) as fh:
+            logins = [line.split("#", 1)[0].strip() for line in fh]
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError("cannot read reviewers file %s" % path) from exc
+    logins = [login for login in logins if login]
+    if not logins:
+        raise RuntimeError("no logins in reviewers file %s" % path)
+    return logins
+
+
+def require_reviewer(login):
+    """Refuse a builder close before the DoD gate or any board writes."""
+    try:
+        reviewers = read_reviewers()
+    except RuntimeError as exc:
+        die("board: GATE ERROR reviewers: %s" % exc, 2)
+    if login not in reviewers:
+        die("board: done refused by the DoD gate: only the reviewer closes tickets; "
+            "move the ticket to review with `board status <ref> review`, "
+            "post the `AC <id> PASS ..` lines and evidence. A merge-gate "
+            "agent that did not build it judges the ticket and `review-close <ref> --agent <id>` posts its verdict", 2)
+
+
+def api(method, path, body=None, token=None):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Accept": "application/json"}
+    if token is not None:
+        headers["Authorization"] = "token " + token
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base_url() + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as e:
+        raise APIError(e.code, path)
+    except urllib.error.URLError:
+        raise APIError(0, path)
+
+
+# ---- schema helpers -------------------------------------------------------
+
+def parse_body(body):
+    """Return the schema fields found on the leading lines of an issue body."""
+    fields = {}
+    for line in (body or "").split("\n"):
+        m = re.match(r"^(from|to|type|status|due|payload):\s?(.*)$", line)
+        if m:
+            fields[m.group(1)] = m.group(2).strip()
+        elif line.strip() == "" and fields:
+            break
+        elif fields:
+            break
+    return fields
+
+
+def set_body_status(body, status):
+    lines = (body or "").split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("status:"):
+            lines[i] = "status: " + status
+            return "\n".join(lines)
+    lines.insert(0, "status: " + status)
+    return "\n".join(lines)
+
+
+def label_name(label):
+    return label.get("name", "")
+
+
+def label_index(token, project):
+    labels = api("GET", "/repos/%s/%s/labels?limit=100" % (ORG, project), token=token)
+    return {label_name(l): l["id"] for l in labels}
+
+
+def item_from_issue(project, issue):
+    fields = parse_body(issue.get("body"))
+    labels = issue.get("labels") or []
+    names = [label_name(l) for l in labels]
+
+    def first(prefix, default=None):
+        for n in names:
+            if n.startswith(prefix):
+                return n[len(prefix):]
+        return default
+
+    status = first("status/") or fields.get("status") or "todo"
+    typ = first("type/") or fields.get("type") or ""
+    frm = first("from/") or fields.get("from") or ""
+    prio = first("prio/") or "p2"
+    due = fields.get("due")
+    if due in (None, ""):
+        due = (issue.get("due_date") or "")[:10] or "-"
+    return {
+        "project": project,
+        "number": issue.get("number"),
+        "status": status,
+        "type": typ,
+        "from": frm,
+        "prio": prio,
+        "due": due,
+        "title": issue.get("title", ""),
+        "body": issue.get("body") or "",
+        "labels": labels,
+    }
+
+
+def inbox_line(item):
+    return "%s#%d [%s] %s from=%s due=%s %s" % (
+        item["project"], item["number"], item["status"], item["type"],
+        item["from"], item["due"], item["title"])
+
+
+def sort_key(item):
+    try:
+        srank = INBOX_ORDER.index(item["status"])
+    except ValueError:
+        srank = len(INBOX_ORDER)
+    try:
+        prank = PRIOS.index(item["prio"])
+    except ValueError:
+        prank = len(PRIOS)
+    return (srank, prank, item["number"])
+
+
+def fetch_inbox(project, token):
+    items = []
+    page = 1
+    while True:
+        path = "/repos/%s/%s/issues?state=open&type=issues&limit=50&page=%d" % (ORG, project, page)
+        data = api("GET", path, token=token)
+        if not isinstance(data, list):
+            break
+        items.extend(item_from_issue(project, issue) for issue in data)
+        if len(data) < 50:
+            break
+        page += 1
+    items.sort(key=sort_key)
+    return items
+
+
+def get_issue(project, number, token):
+    return api("GET", "/repos/%s/%s/issues/%d" % (ORG, project, number), token=token)
+
+
+def parse_ref(ref, me):
+    if "#" in ref:
+        project, num = ref.split("#", 1)
+    else:
+        project, num = me, ref
+    if project not in PROJECTS:
+        die("board: unknown project %s" % project, 2)
+    try:
+        number = int(num)
+    except ValueError:
+        die("board: bad ref %s" % ref, 2)
+    return project, number
+
+
+def active_path(me):
+    return os.path.join(state_dir(), "active-%s" % me)
+
+
+def write_active(me, ref):
+    d = state_dir()
+    os.makedirs(d, exist_ok=True)
+    with open(active_path(me), "w") as fh:
+        fh.write(ref + "\n")
+
+
+def record_taken(project, ref):
+    """Append {ts, sid, project, ticket} for the Claude session that took the ticket, so claude-gov books its tokens to that project.
+    Written only after the take went through; a failed write warns and never fails the take."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not sid:
+        return
+    try:
+        with open(os.path.join(state_dir(), "session-project.jsonl"), "a") as fh:
+            fh.write(json.dumps({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(), "sid": sid,
+                                 "project": project, "ticket": ref, "via": "take"}) + "\n")
+    except OSError as e:
+        print("board: session of %s not recorded (%s); its tokens stay booked as before" % (ref, e), file=sys.stderr)
+
+
+def clear_active(me, ref):
+    path = active_path(me)
+    try:
+        with open(path) as fh:
+            if fh.read().strip() == ref:
+                os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def do_take(project, number, me, token):
+    """Set an issue to doing, comment, record it active, print its inbox line."""
+    issue = get_issue(project, number, token)
+    item = item_from_issue(project, issue)
+    ids = label_index(token, project)
+    keep = [label_name(l) for l in item["labels"] if not label_name(l).startswith("status/")]
+    new_ids = [ids[n] for n in keep if n in ids]
+    new_ids.append(ids["status/doing"])
+    body = set_body_status(item["body"], "doing")
+    api("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, number),
+        {"body": body}, token=token)
+    set_labels(project, number, new_ids, token)
+    api("POST", "/repos/%s/%s/issues/%d/comments" % (ORG, project, number),
+        {"body": "taken by %s on %s" % (os.environ.get("FORGEJO_USER") or "lead-" + me, socket.gethostname())},
+        token=token)
+    ref = "%s#%d" % (project, number)
+    write_active(me, ref)
+    record_taken(project, ref)
+    item["status"] = "doing"
+    print(inbox_line(item))
+    return ref
+
+
+# ---- subcommands ----------------------------------------------------------
+
+def cmd_new(args, me, token):
+    to = args.to
+    if to not in PROJECTS:
+        die("board: unknown project %s" % to, 2)
+    if args.type not in TYPES:
+        die("board: unknown type %s" % args.type, 2)
+    prio = args.prio or "p2"
+    if prio not in PRIOS:
+        die("board: unknown prio %s" % prio, 2)
+    status = args.status or "todo"
+    if status not in ("todo", "ready"):
+        die("board: unknown status %s" % status, 2)
+    due = args.due or "-"
+    if due != "-":
+        try:
+            datetime.datetime.strptime(due, "%Y-%m-%d")
+        except ValueError:
+            die("board: bad due %s" % due, 2)
+    payload = args.payload if args.payload is not None else "-"
+    body = "\n".join([
+        "from: %s" % me,
+        "to: %s" % to,
+        "type: %s" % args.type,
+        "status: %s" % status,
+        "due: %s" % due,
+        "payload: %s" % payload,
+    ])
+    names = ["status/" + status, "type/" + args.type, "from/" + me, "prio/" + prio]
+    if args.judgment:
+        names.append("needs/judgment")
+    ids = label_index(token, to)
+    missing = [n for n in names if n not in ids]
+    if missing:
+        die("board: missing label %s" % missing[0], 2)
+    req = {"title": args.title, "body": body, "labels": [ids[n] for n in names]}
+    if due != "-":
+        req["due_date"] = due + "T23:59:59Z"
+    issue = api("POST", "/repos/%s/%s/issues" % (ORG, to), req, token=token)
+    print("%s#%d" % (to, issue["number"]))
+
+
+def cmd_inbox(args, me, token):
+    project = args.project or me
+    if project not in PROJECTS:
+        die("board: unknown project %s" % project, 2)
+    for item in fetch_inbox(project, token):
+        print(inbox_line(item))
+
+
+def set_labels(project, number, ids, token):
+    """Forgejo ignores `labels` in an issue PATCH; the label set is replaced only through this endpoint."""
+    api("PUT", "/repos/%s/%s/issues/%d/labels" % (ORG, project, number), {"labels": ids}, token=token)
+
+
+def cmd_next(args, me, token):
+    ready = [i for i in fetch_inbox(me, token) if i["status"] == "ready"]
+    if not ready:
+        print("board: nothing ready for %s" % me)
+        sys.exit(3)
+    do_take(me, ready[0]["number"], me, token)
+
+
+def cmd_take(args, me, token):
+    project, number = parse_ref(args.ref, me)
+    do_take(project, number, me, token)
+
+
+def cmd_show(args, me, token):
+    project, number = parse_ref(args.ref, me)
+    issue = get_issue(project, number, token)
+    print("%s#%d [%s] %s" % (project, number, issue["state"], issue["title"]))
+    fields = parse_body(issue.get("body"))
+    for key in ("from", "to", "type", "status", "due", "payload"):
+        print("%s: %s" % (key, fields.get(key, "-")))
+    rest = re.split(r"^payload:.*\n?", issue.get("body") or "", maxsplit=1, flags=re.M)[1:]   # the payload's other lines: the acceptance lines are there
+    if rest and rest[0].strip():
+        print(rest[0].rstrip())
+    if args.n > 0:
+        comments = api("GET", "/repos/%s/%s/issues/%d/comments?limit=50" % (ORG, project, number), token=token)
+        for c in sorted(comments, key=lambda c: c["created_at"])[-args.n:]:
+            print("--- %s %s" % (c["user"]["login"], c["created_at"]))
+            print(c["body"])
+
+
+def cmd_has_op(args, me, token):
+    if not re.fullmatch(r"[0-9a-f]{12}", args.op):
+        die("board: bad op")
+    marker = "<!-- op:%s -->" % args.op
+    comments = "#" in args.target or args.target.isdigit()
+    if comments:
+        project, number = parse_ref(args.target, me)
+        path = "/repos/%s/%s/issues/%d/comments?" % (ORG, project, number)
+    else:
+        project = args.target
+        if project not in PROJECTS:
+            die("board: unknown project %s" % project)
+        path = "/repos/%s/%s/issues?state=all&type=issues&sort=created&direction=desc&" % (ORG, project)
+    # Forgejo ignores limit/page on an issue's comments and returns them all: one GET, never a page loop
+    for page in range(1, 2 if comments else 21):
+        rows = api("GET", path + ("" if comments else "limit=50&page=%d" % page), token=token) or []
+        for row in rows:
+            if marker in (row.get("body") or ""):
+                print(row["id"] if comments else "%s#%d" % (project, row["number"]))
+                return
+        if len(rows) < 50:
+            break
+    sys.exit(3)
+
+
+def cmd_closed(args, me, token):
+    """One JSON line per issue closed at or after --since: ref, closed_at, title, newest 'done: ' proof."""
+    if args.project not in PROJECTS:
+        die("board: unknown project %s" % args.project)
+    try:
+        since = datetime.datetime.fromisoformat(args.since)
+    except ValueError:
+        die("board: --since is not an ISO time: %s" % args.since, 2)
+    if since.tzinfo is None:
+        die("board: --since needs a UTC offset", 2)
+    path = "/repos/%s/%s/issues?state=closed&type=issues&since=%s&limit=50&page=" % (
+        ORG, args.project, urllib.parse.quote(since.isoformat()))
+    for page in range(1, 21):
+        rows = api("GET", path + str(page), token=token) or []
+        for issue in rows:
+            closed = issue.get("closed_at")
+            if not closed or datetime.datetime.fromisoformat(closed) < since:
+                continue
+            notes = api("GET", "/repos/%s/%s/issues/%d/comments" % (ORG, args.project, issue["number"]), token=token) or []
+            proof = next((c["body"][6:].strip() for c in reversed(notes) if (c.get("body") or "").startswith("done: ")), None)
+            print(json.dumps({"ref": "%s#%d" % (args.project, issue["number"]), "closed_at": closed,
+                              "title": issue.get("title"), "proof": proof}))
+        if len(rows) < 50:
+            break
+    else:  # page 20 was full: the list is cut, never a silent "all"
+        die("board: closed list cut at 20 pages (1000 issues); narrow --since", 3)
+
+
+def cmd_update(args, me, token):
+    """Post a comment; --as-reviewer signs it as the reviewer (the review: and live: lines dod-gate e and f ask for)."""
+    if args.as_reviewer:
+        require_reviewer(args.acting_login)
+    project, number = parse_ref(args.ref, me)
+    text = " ".join(args.text)
+    api("POST", "/repos/%s/%s/issues/%d/comments" % (ORG, project, number), {"body": text}, token=token)
+    print("%s#%d" % (project, number))
+
+
+def cmd_status(args, me, token):
+    project, number = parse_ref(args.ref, me)
+    state = args.state
+    if state not in STATUSES or state == "done":
+        die("board: unknown status %s" % state, 2)
+    issue = get_issue(project, number, token)
+    item = item_from_issue(project, issue)
+    ids = label_index(token, project)
+    keep = [label_name(l) for l in item["labels"]
+            if not label_name(l).startswith("status/") and label_name(l) != "needs/owner"]
+    if state == "blocked-owner":
+        keep.append("needs/owner")
+    new_ids = [ids[n] for n in keep if n in ids]
+    new_ids.append(ids["status/" + state])
+    body = set_body_status(item["body"], state)
+    patch = {"body": body}
+    if state == "ready":  # `status ready` on a closed ticket reopens it; reap's `review` never does
+        patch["state"] = "open"
+    api("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, number), patch, token=token)
+    set_labels(project, number, new_ids, token)
+    item["status"] = state
+    if state == "blocked-owner":  # tell the coordinator at once, never wait for a sweep
+        subprocess.run([os.path.expanduser("~/bin/fleet-event"), "board-%s-%d-%s" % (project, number, state), project,
+                        "%s#%d blocked on owner: %s | act: the %s lead decides it from the standing rules, records the reason on the ticket and sets it ready; only real money or exposing code goes to the owner" % (project, number, item["title"][:200], project)], timeout=10)
+    print(inbox_line(item))
+
+
+def cmd_build(args, me, token):
+    """Name the build contract and worktree on the payload line, where board-pull looks for them; other text stays."""
+    if not (os.path.isabs(args.contract) and os.path.isfile(args.contract)):
+        die("board: contract is not an existing absolute file: %s" % args.contract)
+    if not (os.path.isabs(args.worktree) and os.path.isdir(args.worktree)):
+        die("board: worktree is not an existing absolute folder: %s" % args.worktree)
+    if re.search(r"\s", args.contract + args.worktree) or args.timeout <= 0:
+        die("board: no blanks in a path, and a timeout above 0")
+    project, number = parse_ref(args.ref, me)
+    lines = (get_issue(project, number, token).get("body") or "").split("\n")
+    at = next((i for i, line in enumerate(lines) if line.startswith("payload:")), None)
+    if at is None:
+        die("board: %s#%d has no payload line" % (project, number))
+    text = re.sub(r"(\s(contract|worktree|timeout)=\S+)+\s*$", "", lines[at][8:]).strip()  # only the keys at the end
+    lines[at] = "payload: %s contract=%s worktree=%s timeout=%d" % (text, args.contract, args.worktree, args.timeout)
+    api("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, number), {"body": "\n".join(lines)}, token=token)
+    print("%s#%d %s" % (project, number, lines[at]))
+
+
+def proof_ok(text):
+    if re.search(r"(?<![0-9A-Za-z])[0-9a-fA-F]{7,40}(?![0-9A-Za-z])", text):
+        return True
+    for tok in re.findall(r"/[^\s]+", text):
+        cand = tok.rstrip(".,;:)\"'")
+        if cand.startswith("/") and os.path.exists(cand):
+            return True
+    return False
+
+
+def dod_gate(project, number, proof):
+    """Refuse a close unless dod-gate passes (BOARD_DOD_GATE overrides the binary for tests)."""
+    exe = os.path.expanduser(os.environ.get("BOARD_DOD_GATE") or "~/bin/dod-gate")
+    try:
+        r = subprocess.run([exe, "--proof", proof, "%s#%d" % (project, number)],
+                           capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as e:
+        die("board: GATE ERROR dod-gate not runnable: %s" % e, 2)
+    if r.returncode != 0:
+        die("board: done refused by the DoD gate\n" + (r.stdout + r.stderr).strip() +
+            "\nfix: ticket body needs `- P1: ..`, `- N1: ..`, `- E1: ..` lines; comment `AC <id> PASS <sha|path>` per line, "
+            "`review: MERGE opus <verdict path|sha>`, and pass --proof with the merged sha (a `code: no` line for a ticket without code: an existing path). "
+            "A duplicate needs only the comment `duplicate: <project>#<n>` (--proof then names any existing path)", 2)
+
+
+def cmd_done(args, me, token):
+    """Close a ticket only as an authorised reviewer after the DoD gate passes."""
+    require_reviewer(getattr(args, "acting_login", ""))
+    if not proof_ok(args.proof):
+        die("board: done needs proof", 2)
+    project, number = parse_ref(args.ref, me)
+    dod_gate(project, number, args.proof)
+    issue = get_issue(project, number, token)
+    item = item_from_issue(project, issue)
+    api("POST", "/repos/%s/%s/issues/%d/comments" % (ORG, project, number),
+        {"body": "done: " + args.proof}, token=token)
+    ids = label_index(token, project)
+    keep = [label_name(l) for l in item["labels"] if not label_name(l).startswith("status/")]
+    new_ids = [ids[n] for n in keep if n in ids]
+    body = set_body_status(item["body"], "done")
+    api("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, number),
+        {"body": body, "state": "closed"}, token=token)
+    set_labels(project, number, new_ids, token)
+    clear_active(me, "%s#%d" % (project, number))
+    print("%s#%d" % (project, number))
+
+
+def cmd_owner(args, me, token):
+    ranked = []
+    for idx, project in enumerate(PROJECTS):
+        items = fetch_inbox(project, token)
+        for item in items:
+            if item["status"] == "blocked-owner":
+                ranked.append((idx, item))
+    ranked.sort(key=lambda pair: (PRIOS.index(pair[1]["prio"]) if pair[1]["prio"] in PRIOS else len(PRIOS),
+                                  pair[0], pair[1]["number"]))
+    for _, item in ranked:
+        print(inbox_line(item))
+
+
+def cmd_active(args, me, token):
+    try:
+        with open(active_path(me)) as fh:
+            content = fh.read().strip()
+    except FileNotFoundError:
+        err("board: no active ticket for %s" % me)
+        sys.exit(3)
+    print(content)
+
+
+def cmd_labels(args, me, token):
+    project, number = parse_ref(args.ref, me)
+    issue = get_issue(project, number, token)
+    for label in issue.get("labels") or []:
+        print(label_name(label))
+
+
+def creation_parser(sub):
+    """Add creation parser command arguments."""
+    n = sub.add_parser("new")
+    n.add_argument("to")
+    n.add_argument("--type", required=True)
+    n.add_argument("--title", required=True)
+    n.add_argument("--payload")
+    n.add_argument("--due")
+    n.add_argument("--prio")
+    n.add_argument("--judgment", action="store_true")
+    n.add_argument("--status")
+
+    h = sub.add_parser("handoff")
+    h.add_argument("to")
+    h.add_argument("--title", required=True)
+    h.add_argument("--payload", required=True)
+    h.add_argument("--due")
+
+
+
+def reading_parser(sub):
+    """Add reading parser command arguments."""
+    i = sub.add_parser("inbox")
+    i.add_argument("project", nargs="?")
+
+    sub.add_parser("next")
+
+    t = sub.add_parser("take")
+    t.add_argument("ref")
+
+    l = sub.add_parser("labels")
+    l.add_argument("ref")
+
+    show = sub.add_parser("show")
+    show.add_argument("ref")
+    show.add_argument("-n", type=int, default=5)
+
+    u = sub.add_parser("update")
+    u.add_argument("--as-reviewer", action="store_true")
+    u.add_argument("ref")
+    u.add_argument("text", nargs="+")
+
+
+
+def workflow_parser(sub):
+    """Add workflow parser command arguments."""
+    check = sub.add_parser("has-op")
+    check.add_argument("target")
+    check.add_argument("op")
+
+    s = sub.add_parser("status")
+    s.add_argument("ref")
+    s.add_argument("state")
+
+    b = sub.add_parser("build")
+    b.add_argument("ref")
+    b.add_argument("--contract", required=True)
+    b.add_argument("--worktree", required=True)
+    b.add_argument("--timeout", type=int, default=3600)
+
+    d = sub.add_parser("done")
+    d.add_argument("--as-reviewer", action="store_true")
+    d.add_argument("ref")
+    d.add_argument("--proof", required=True)
+
+    c = sub.add_parser("closed")
+    c.add_argument("project")
+    c.add_argument("--since", required=True)
+
+    sub.add_parser("owner")
+    sub.add_parser("active")
+
+
+def build_parser():
+    """Build the board command parser."""
+    p = argparse.ArgumentParser(prog="board", description="local Forgejo fleet board")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    creation_parser(sub)
+    reading_parser(sub)
+    workflow_parser(sub)
+    return p
+
+
+def main(argv=None):
+    """Dispatch the CLI with the selected actor's credentials."""
+    args = build_parser().parse_args(argv)
+    me = resolve_me()
+    signed = args.cmd == "done" or getattr(args, "as_reviewer", False)
+    token = done_identity(args, me) if signed else read_token(me)
+    if args.cmd == "handoff":
+        args.type, args.status, args.prio, args.judgment = "handoff", "ready", "p2", False
+        args.cmd = "new"
+    commands = {"new": cmd_new, "inbox": cmd_inbox, "next": cmd_next, "take": cmd_take,
+                "labels": cmd_labels, "show": cmd_show, "update": cmd_update, "has-op": cmd_has_op,
+                "status": cmd_status, "build": cmd_build, "done": cmd_done, "closed": cmd_closed,
+                "owner": cmd_owner, "active": cmd_active}
+    try:
+        commands[args.cmd](args, me, token)
+    except APIError as e:
+        die("board: HTTP %d %s" % (e.code, e.path), 1)
+
+
+if __name__ == "__main__":
+    main()

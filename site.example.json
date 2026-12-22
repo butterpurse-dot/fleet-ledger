@@ -1,0 +1,24 @@
+{
+  "board_url": "http://127.0.0.1:3000/api/v1",
+  "org": "example",
+  "projects": {
+    "alpha": "A",
+    "beta": "B"
+  },
+  "main": "alpha",
+  "pointer_only": [],
+  "primary": "host-a",
+  "home_hosts": {
+    "user-a": "host-a"
+  },
+  "private_dirs": "",
+  "queue": {
+    "projects": ["alpha", "beta"],
+    "readable": ["alpha"],
+    "write_only": ["beta"],
+    "hosts": ["host-a", "host-b"],
+    "key_only": ["host-c"],
+    "repos": ["example/alpha"],
+    "git_hosts": ["host-a"]
+  }
+}

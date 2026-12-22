@@ -1,0 +1,8 @@
+{
+  "name": "fleet-ledger",
+  "version": "1.0.15",
+  "description": "The fleet open-ask ledger: every request is filed, and stays open until a reviewer accepts proof.",
+  "author": {
+    "name": "fleet-ledger"
+  }
+}

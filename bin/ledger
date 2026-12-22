@@ -1,0 +1,1911 @@
+#!/usr/bin/env python3
+"""ledger: the fleet open-ask ledger.
+
+Scripts do the work; a model is used only for judgment. Every owner ask is filed on the board (Forgejo) as an issue in
+<org>/<project> under a project topic, carrying date asked, owner, status and proof (a commit
+sha, a file on its host, a ticket its reviewer closed, "answered: ..." or "refused: ..."). `ledger close` offers the proof;
+a reviewer who did not do the work closes the ask. The model only ever sees failures.
+
+This file reuses `board` as a module (never copies it, never calls its 20 s `api`): every network
+call goes through `http_json` here, whose timeout is $LEDGER_HTTP_TIMEOUT (default 4 s).
+"""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import html
+import importlib.machinery
+import io
+import json
+import os
+import re
+import select
+import subprocess
+import socket
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# ---- board module reuse ---------------------------------------------------
+
+def _load_board():
+    path = os.environ.get("BOARD_BIN")
+    if path:
+        return importlib.machinery.SourceFileLoader("board", path).load_module()
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    local = os.path.join(script_dir, "board")
+    if os.path.exists(local):
+        return importlib.machinery.SourceFileLoader("board", local).load_module()
+    return importlib.machinery.SourceFileLoader("board", os.path.expanduser("~/bin/board")).load_module()
+
+
+board = _load_board()
+
+ORG = board.ORG
+PROJECTS = board.PROJECTS
+MAIN = board.SITE["main"]
+PREFIX = dict(board.SITE["projects"])
+PREFIX_OF = {v: k for k, v in PREFIX.items()}
+
+LABELS = {"ledger/ask": "#1d76db", "ledger/topic": "#5319e7", "ledger/refused": "#b60205",
+          "ledger/no-topic": "#d93f0b", "ledger/escalation": "#e11d21", "ledger/review": "#fbca04"}
+LIMIT = 50
+DEFAULT_CONF = "~/.config/fleet/ledger.conf"
+DEFAULT_STATE = "~/.local/state/ledger"
+
+HDR_KEYS = ("ledger", "topic", "asked", "owner", "status", "proof",
+            "session", "host", "ask-sha", "parent", "text", "source", "proposed-by")
+HDR_LINE_RE = re.compile(r"^([a-z-]+):\s?(.*)$")
+
+SKIP_PATTERNS = [re.compile(p, re.S) for p in (
+    r"<(task-notification|wake|cross-session|webhook-payload|child-session-event|"
+    r"system-reminder|command-name|local-command|scheduled-task|agent-message)\b",
+    # A coordinator relay to a project thread arrives inside this wrapper. Skipped only when the
+    # wrapper is the whole prompt: text after its closing tag may be the owner's. A relay that cites the owner
+    # (author="user") carries the owner's words and is never skipped.
+    r"<project_claude_message\b[^>]*>\s*<relay\b(?!.*<cited\b[^>]*author=[\"']user\b)"
+    r"(?:(?!</project_claude_message>).)*</project_claude_message>\s*$",
+    # The same relay without the wrapper: skipped only when it is the whole prompt.
+    r"<relay\b(?!.*<cited\b[^>]*author=[\"']user\b)(?:(?!</relay>).)*</relay>\s*$",
+    r"coord: new message\(s\) for your role",
+    r"New fleet work is queued for you",
+    r"yielded \S+ to \S+, stop$",
+    # Prompts a script or a predecessor session sends are not owner asks.
+    r"(CAP SPENT: [^\n]*\n)?Resume [^\n]{1,300}?Read (memory )?\S*project_\S+_handoff_\d{8}",
+    r"CAP SPENT: \S+, no Claude building until the reset\s*$",
+    r"You are the ONE Fable session",
+    r"(Re)?[Ss]tarted by systemd (\(\S+\) )?on \S+ at ",
+)]
+PROOF_RE = re.compile(r"^(log|refused):\s*\S.{5,}", re.S)
+TICKET_RE = re.compile(r"\b([a-z][a-z0-9-]*)#(\d+)\b")
+PRIVATE_DIR_RE = re.compile(board.SITE["private_dirs"] or r"(?!)", re.I)
+HEX_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
+ESC_ASK_RE = re.compile(r"^ask: (\S+)$", re.M)
+
+# The owner's own messages inside a relay or a wake. The server writes these tags.
+# Only a prompt that is such a wrapper is searched, so a transcript or a report that quotes one is not.
+CARRIER_RE = re.compile(r"\s*(A message from this project\S{0,3} coordinator session\b|"
+                        r"<(coordinator-relay|relay|wake)\b|<project_claude_message\b[^>]*>\s*<relay\b)")
+OWNER_MSG_RE = re.compile(r"<(cited|message)\b([^>]*)>(.*?)</\1>", re.S)
+ATTR_RE = re.compile(r"""([a-z-]+)=(?:"([^"]*)"|'([^']*)')""")
+CARRIER_BLOCK_RE = re.compile(r"<(coordinator-relay|project_claude_message|relay|wake)\b.*?</\1>", re.S)
+ESC_RAISED_RE = re.compile(r"\nraised: (\S+)")
+REVIEW_TITLE = "OWNER ASKS waiting for a reviewer"
+
+
+class Unreachable(Exception):
+    """The board could not be reached (DNS, refused, timeout, socket error)."""
+
+
+class HTTPFail(Exception):
+    def __init__(self, code):
+        Exception.__init__(self, "HTTP %s" % code)
+        self.code = code
+
+
+# ---- paths, config, clock -------------------------------------------------
+
+def state_dir():
+    return os.path.expanduser(os.environ.get("LEDGER_STATE") or DEFAULT_STATE)
+
+
+def ensure_state():
+    os.makedirs(state_dir(), exist_ok=True)
+
+
+def conf_path():
+    return os.path.expanduser(os.environ.get("LEDGER_CONF") or DEFAULT_CONF)
+
+
+def read_conf():
+    """KEY=VALUE lines read (never sourced); returns a dict plus _IGNORE_RE list."""
+    cfg = {"SWEEP_EVERY_MIN": "180", "STALE_HOURS": "48", "STOP_MAX_BLOCKS": "3", "ESCALATE_HOURS": "2", "ESCALATE_MAX": "10",
+           "PRIMARY": board.SITE["primary"], "POINTER_ONLY": " ".join(board.SITE["pointer_only"]), "_IGNORE_RE": []}
+    try:
+        with open(conf_path()) as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key, val = key.strip(), val.strip()
+                if key == "IGNORE_RE":
+                    cfg["_IGNORE_RE"].append(val)
+                elif key:
+                    cfg[key] = val
+    except OSError:
+        pass
+    return cfg
+
+
+def conf_int(key, default):
+    try:
+        return int(read_conf().get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def conf_float(key, default):
+    try:
+        return float(read_conf().get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def pointer_only():
+    return read_conf().get("POINTER_ONLY", "").split()
+
+
+def now():
+    env = os.environ.get("LEDGER_NOW")
+    if env:
+        return parse_iso(env)
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def parse_iso(text):
+    s = (text or "").strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
+
+
+def now_iso():
+    return now().astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def epoch():
+    return int(now().timestamp())
+
+
+def hhmm(text):
+    try:
+        return parse_iso(text).astimezone(datetime.timezone.utc).strftime("%H:%M")
+    except (ValueError, TypeError):
+        return "--:--"
+
+
+def err(msg):
+    sys.stderr.write(msg + "\n")
+
+
+def die(msg, code=2):
+    err(msg)
+    sys.exit(code)
+
+
+# ---- ids ------------------------------------------------------------------
+
+def id_for(project, number):
+    return "%s-%d" % (PREFIX[project], number)
+
+
+def parse_id(text):
+    m = re.fullmatch(r"([A-Z]+)-(\d+)", text or "")
+    if not m:
+        return None
+    project = PREFIX_OF.get(m.group(1))
+    return (project, int(m.group(2))) if project else None
+
+
+# ---- local state ----------------------------------------------------------
+
+def _p(*parts):
+    return os.path.join(state_dir(), *parts)
+
+
+def read_json(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def read_jsonl(path):
+    out = []
+    try:
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return out
+
+
+def write_atomic(path, text):
+    """Temp file + os.replace (filed.json, cache-*, .blocks)."""
+    d = os.path.dirname(path) or "."
+    try:
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".ledger-tmp-")
+    except OSError:
+        return
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def write_text(path, text):
+    """Write a state file; True when written (callers that do not care ignore it)."""
+    ensure_state()
+    try:
+        with open(path, "w") as fh:
+            fh.write(text)
+        return True
+    except OSError:
+        return False
+
+
+def read_text(path):
+    try:
+        with open(path) as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def append_jsonl(path, obj):
+    ensure_state()
+    try:
+        with open(path, "a") as fh:
+            fh.write(json.dumps(obj) + "\n")
+    except OSError:
+        pass
+
+
+def spool_path():
+    return _p("spool.jsonl")
+
+
+def filed_path():
+    return _p("filed.json")
+
+
+def closes_path():
+    return _p("closes.jsonl")
+
+
+def flags_path():
+    return _p("flags.jsonl")
+
+
+def cache_path(project):
+    return _p("cache-%s.json" % project)
+
+
+def report_sha_path(project):
+    return _p("report-%s.sha" % project)
+
+
+def blocks_path(sid):
+    return _p("sessions", "%s.blocks" % sid)
+
+
+def write_flag(session, project, kind, detail):
+    rec = {"ts": now_iso(), "host": socket.gethostname(), "session": session or "",
+           "project": project or "", "kind": kind, "detail": (detail or "")[:500]}
+    append_jsonl(flags_path(), rec)
+    # board-sweep reads only the board flags files, so a ledger flag is copied there for FLAGS.md.
+    board_state = os.path.expanduser(os.environ.get("BOARD_STATE") or "~/.local/state/board")
+    try:
+        os.makedirs(board_state, exist_ok=True)
+        append_jsonl(os.path.join(board_state, "flags.jsonl"), dict(rec, kind="ledger-" + kind))
+    except OSError:
+        pass
+
+
+# ---- network --------------------------------------------------------------
+
+def http_timeout():
+    try:
+        return float(os.environ.get("LEDGER_HTTP_TIMEOUT", "4"))
+    except ValueError:
+        return 4.0
+
+
+def http_json(method, path, body=None, token=None):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Accept": "application/json"}
+    if token is not None:
+        headers["Authorization"] = "token " + token
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(board.base_url() + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=http_timeout()) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as e:
+        raise HTTPFail(e.code)
+    except (urllib.error.URLError, OSError) as e:
+        raise Unreachable(str(e))
+
+
+def token_for(project):
+    """The project's board token, or None when it is missing (board.read_token calls sys.exit)."""
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(buf):
+            return board.read_token(project)
+    except SystemExit:
+        return None
+
+
+def project_for(cwd):
+    """First $BOARD_MAP row whose regex re.search-matches cwd, or None."""
+    mapfile = os.path.expanduser(os.environ.get("BOARD_MAP") or "~/.config/fleet/board-projects.tsv")
+    try:
+        with open(mapfile) as fh:
+            for raw in fh:
+                line = raw.rstrip("\n")
+                if not line.strip() or line.lstrip().startswith("#") or "\t" not in line:
+                    continue
+                rx, project = line.split("\t", 1)
+                project = project.strip()
+                try:
+                    if re.search(rx, cwd):
+                        return project
+                except re.error:
+                    continue
+    except OSError:
+        pass
+    return None
+
+
+# ---- body header helpers --------------------------------------------------
+
+def parse_header(body):
+    fields = {}
+    for line in (body or "").split("\n"):
+        m = HDR_LINE_RE.match(line)
+        if m and m.group(1) in HDR_KEYS:
+            fields[m.group(1)] = m.group(2).strip()
+        elif line.strip() == "" and fields:
+            break
+        elif fields:
+            break
+    return fields
+
+
+def set_header(body, key, value):
+    lines = (body or "").split("\n")
+    last = -1
+    i = 0
+    while i < len(lines):
+        m = HDR_LINE_RE.match(lines[i])
+        if m and m.group(1) in HDR_KEYS:
+            last = i
+            i += 1
+        else:
+            break
+    for i in range(last + 1):
+        if lines[i].startswith(key + ":"):
+            lines[i] = "%s: %s" % (key, value)
+            return "\n".join(lines)
+    lines.insert(last + 1, "%s: %s" % (key, value))
+    return "\n".join(lines)
+
+
+def ask_title(text):
+    first = (text or "").split("\n", 1)[0][:80]
+    return "ask: %s" % first
+
+
+def find_source(project, token, source):
+    """The number of the ask that already holds this message id, or None."""
+    if not source:
+        return None
+    for issue in list_issues(project, token, label="ledger/ask", state="all"):
+        if re.search(r"\b%s\b" % re.escape(source), issue.get("body") or ""):
+            return issue["number"]
+    return None
+
+
+def ask_body(project, topic, asked, owner, status, proof, session, host, ask_sha, text, source=""):
+    hdr = ["ledger: ask", "topic: %s" % topic, "asked: %s" % asked, "owner: %s" % owner,
+           "status: %s" % status, "proof: %s" % proof, "session: %s" % session,
+           "host: %s" % host, "ask-sha: %s" % ask_sha]
+    if project in pointer_only():
+        hdr.append("text: local spool %s:%s ask-sha %s" % (host, spool_path(), ask_sha))
+    if source:
+        hdr.append("source: %s" % source)
+    if project in pointer_only():
+        return "\n".join(hdr)
+    quoted = "\n".join("> " + ln for ln in (text or "").split("\n"))
+    return "\n".join(hdr) + "\n\n" + quoted
+
+
+def build_topic_body(project, parent):
+    return "\n".join(["ledger: topic", "parent: %s" % (parent or ""),
+                      "owner: lead-%s" % project, "status: open"])
+
+
+# ---- proof rule -----------------------------------------------------------
+
+def valid_proof(text):
+    text = text or ""
+    if board.proof_ok(text):
+        return True
+    return bool(PROOF_RE.match(text))
+
+
+PROOF_HELP = ("one of: <project>#<n>, a ticket its reviewer closed (it closes the ask at once when that ticket names it); a commit on the project's trunk; "
+              "a file under a home folder on any host; \"answered: <where, what>\" for a question; \"refused: <who decided, why>\"")
+
+
+def refuse_proof(why=""):
+    die("ledger: proof refused: %sgive %s" % (why + "; " if why else "", PROOF_HELP), 2)
+
+
+def dod_module():
+    """dod-gate already knows every project's trunk and how to look on another host; None when it is not installed."""
+    path = os.environ.get("LEDGER_DOD_GATE") or os.path.expanduser("~/bin/dod-gate")
+    try:
+        return importlib.machinery.SourceFileLoader("dod_gate", path).load_module()
+    except (OSError, SyntaxError, ImportError):
+        return None
+
+
+def ask_names(project, token, issue):
+    """What a ticket must say to close this ask by itself: the ask's id or the owner's message id. Nothing, so the proof waits for
+    a reviewer, when the ask was reopened before or names a ticket that no reviewer closed yet (one part done is not all of it)."""
+    body = issue.get("body") or ""
+    if any(re.match(r"ledger( sweep)?: reopened", c.get("body") or "") for c in list_comments(project, token, issue["number"])):
+        return []
+    named = {(p, int(n)) for p, n in TICKET_RE.findall(body) if p in PROJECTS}
+    if any(not reviewer_closed(p, n) for p, n in named):
+        return []
+    source = parse_header(body).get("source", "")
+    return [id_for(project, issue["number"])] + ([source] if source else [])
+
+
+def reviewer_closed(project, number, names=()):
+    """"" when no reviewer login closed this ticket (its last `done:` comment), "about" when one did and the
+    ticket named the ask before that close, so the reviewer saw it, else "other"."""
+    token = token_for(project)
+    if token is None:
+        raise Unreachable("no token for %s" % project)
+    try:
+        issue = get_issue(project, token, number)
+    except HTTPFail as e:
+        if e.code == 404:
+            return ""
+        raise
+    if issue.get("state") != "closed" or any(n.startswith("ledger/") for n in issue_label_names(issue)):
+        return ""
+    comments = list_comments(project, token, number)
+    done = [i for i, c in enumerate(comments) if re.match(r"done:", c.get("body") or "")]
+    if not done or ((comments[done[-1]].get("user") or {}).get("login") or "") not in board.read_reviewers():
+        return ""
+    said = "\n".join([issue.get("title") or "", issue.get("body") or ""] + [c.get("body") or "" for c in comments[:done[-1] + 1]])
+    return "about" if any(re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(n), said) for n in names) else "other"
+
+
+def check_proof(project, proof, names=()):
+    """(verdict, kind, why): verdict ok, no or unknown (a host or the board did not answer). Looks, never trusts the text.
+    kind `ticket` closes the ask by itself, because a reviewer judged a ticket that names this ask; `evidence` and `words` wait for a reviewer."""
+    proof = proof or ""
+    if re.match(r"(refused|answered):\s*\S.{5,}", proof, re.S):
+        return "ok", "words", ""
+    try:
+        refs = [(p, int(n)) for p, n in TICKET_RE.findall(proof) if p in PROJECTS]
+        if refs:
+            found = {"%s#%d" % r: reviewer_closed(r[0], r[1], names) for r in refs}
+            still = [r for r, how in found.items() if not how]
+            if still:
+                return "no", "ticket", "not closed by a reviewer: %s" % ", ".join(still)
+            return "ok", "ticket" if "about" in found.values() else "evidence", ""
+        dod = dod_module()
+        if dod is None:
+            return "unknown", "evidence", "dod-gate is not installed here"
+        # The path first: a dated folder name looks like a short sha.
+        named = re.search(r"/home/[a-z]+/\S", proof)
+        if named:
+            path = dod.existing_path(proof)
+            if path and re.match(r"/home/[a-z]+/[^/]", path):
+                return "ok", "evidence", ""
+        sha = dod.SHA_RE.search(re.sub(r"/home/\S+", " ", proof))
+        if sha:
+            rows = os.environ.get("LEDGER_DOD_REPOS")
+            unknown = ""
+            for git_dir, refnames in [r for p in dict.fromkeys((project, MAIN)) for r in dod.load_repos(p, rows)]:
+                try:
+                    if dod.is_ancestor(git_dir, sha.group(0), refnames):
+                        return "ok", "evidence", ""
+                except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                    unknown = str(e)
+            return ("unknown", "evidence", unknown) if unknown else ("no", "evidence", "%s is on no trunk" % sha.group(0))
+        if named:
+            return "no", "evidence", "no such file on its host"
+    except (Unreachable, HTTPFail, RuntimeError, OSError, subprocess.SubprocessError) as e:
+        return "unknown", "evidence", str(e) or type(e).__name__
+    return "no", "words", "nothing in it can be checked"
+
+
+# ---- board helpers --------------------------------------------------------
+
+def ensure_labels(project, token):
+    data = http_json("GET", "/repos/%s/%s/labels?limit=100" % (ORG, project), token=token)
+    have = {}
+    for label in data or []:
+        if isinstance(label, dict) and label.get("name"):
+            have[label["name"]] = label.get("id")
+    for name, color in sorted(LABELS.items()):
+        if name not in have:
+            created = http_json("POST", "/repos/%s/%s/labels" % (ORG, project),
+                                {"name": name, "color": color}, token=token)
+            have[name] = (created or {}).get("id")
+    return have
+
+
+def list_issues(project, token, label=None, state="open"):
+    out = []
+    page = 1
+    while True:
+        path = "/repos/%s/%s/issues?type=issues&limit=%d&page=%d" % (ORG, project, LIMIT, page)
+        if label:
+            path += "&labels=" + urllib.parse.quote(label, safe="")
+        if state:
+            path += "&state=" + state
+        data = http_json("GET", path, token=token)
+        if not isinstance(data, list):
+            break
+        # Forgejo ignores a labels= filter naming a label the repo lacks and returns every issue
+        # (seen live), so the label is also checked here.
+        out.extend(i for i in data if not label or label in issue_label_names(i))
+        if len(data) < LIMIT:
+            break
+        page += 1
+    return out
+
+
+def get_issue(project, token, number):
+    return http_json("GET", "/repos/%s/%s/issues/%d" % (ORG, project, number), token=token)
+
+
+def create_issue(project, token, title, body, label_names):
+    ids = ensure_labels(project, token)
+    label_ids = [ids[n] for n in label_names if n in ids]
+    return http_json("POST", "/repos/%s/%s/issues" % (ORG, project),
+                     {"title": title, "body": body, "labels": label_ids}, token=token)
+
+
+def set_issue_labels(project, token, issue, names, label_ids):
+    ids = [label_ids[n] for n in names if n in label_ids]
+    http_json("PUT", "/repos/%s/%s/issues/%d/labels" % (ORG, project, issue["number"]),
+              {"labels": ids}, token=token)
+
+
+def add_issue_label(project, token, number, label_id):
+    """Add one label, keeping the others (Forgejo POST adds; PUT would replace them)."""
+    http_json("POST", "/repos/%s/%s/issues/%d/labels" % (ORG, project, number),
+              {"labels": [label_id]}, token=token)
+
+
+def remove_issue_label(project, token, number, label_id):
+    """Remove one label, keeping the others (a PUT from an older read could drop labels added since)."""
+    http_json("DELETE", "/repos/%s/%s/issues/%d/labels/%d" % (ORG, project, number, label_id), token=token)
+
+
+def comment(project, token, number, text):
+    http_json("POST", "/repos/%s/%s/issues/%d/comments" % (ORG, project, number),
+              {"body": text}, token=token)
+
+
+def list_comments(project, token, number):
+    data = http_json("GET", "/repos/%s/%s/issues/%d/comments" % (ORG, project, number), token=token)
+    return data if isinstance(data, list) else []
+
+
+def issue_label_names(issue):
+    return [l.get("name") for l in issue.get("labels") or [] if isinstance(l, dict)]
+
+
+def topic_exists(project, token, tid):
+    pid = parse_id(tid)
+    if not pid or pid[0] != project:
+        return False
+    try:
+        issue = get_issue(project, token, pid[1])
+    except HTTPFail as e:
+        if e.code == 404:
+            return False
+        raise
+    return "ledger/topic" in issue_label_names(issue)
+
+
+def ask_item(project, issue):
+    h = parse_header(issue.get("body"))
+    return {"id": id_for(project, issue["number"]), "number": issue["number"],
+            "title": issue.get("title", ""), "topic": h.get("topic", ""),
+            "status": h.get("status", "open"), "proof": h.get("proof", ""),
+            "asked": h.get("asked", ""), "owner": h.get("owner", ""),
+            "ask_sha": h.get("ask-sha", ""), "updated": issue.get("updated_at", "")}
+
+
+def refresh_cache(project, token):
+    issues = list_issues(project, token, label="ledger/ask", state="open")
+    items = [ask_item(project, i) for i in issues]
+    items.sort(key=lambda x: x["number"])
+    write_atomic(cache_path(project), json.dumps({"fetched": now_iso(), "items": items}))
+    return items
+
+
+# ---- close resolution -----------------------------------------------------
+
+def ref_matches_sha(ref, sha):
+    if not ref or not sha:
+        return False
+    if ref.lower() == sha.lower():
+        return True
+    return bool(HEX_RE.match(ref)) and sha.lower().startswith(ref.lower())
+
+
+def is_closed(sha, filed_id, closes):
+    for row in closes:
+        if row.get("rejected") or row.get("status") == "open" or not row.get("proof"):
+            continue
+        ref = str(row.get("ref", ""))
+        if ref == sha or (filed_id and ref == filed_id):
+            return True
+        if ref_matches_sha(ref, sha):
+            return True
+        if filed_id and ref_matches_sha(ref, filed_id):
+            return True
+    return False
+
+
+def resolve_ref(ref, filed):
+    pid = parse_id(ref)
+    if pid:
+        return pid
+    if ref and HEX_RE.match(ref):
+        matches = [sha for sha in filed if sha.lower().startswith(ref.lower())]
+        if len(matches) == 1:
+            return parse_id(filed[matches[0]])
+    return None
+
+
+def unresolved_refs(sid):
+    spool = read_jsonl(spool_path())
+    filed = read_json(filed_path(), {})
+    closes = read_jsonl(closes_path())
+    refs, seen = [], set()
+    for row in spool:
+        # A relayed message is the lead's work, not this session's: the timer hands it over as a ticket, Stop never holds it.
+        if row.get("session") != sid or row.get("source"):
+            continue
+        sha = row.get("ask_sha", "")
+        if not sha:
+            continue
+        filed_id = filed.get(sha)
+        if is_closed(sha, filed_id, closes):
+            continue
+        ref = filed_id if filed_id else "ask:" + sha[:8]
+        if ref not in seen:
+            seen.add(ref)
+            refs.append(ref)
+    refs.sort()
+    return refs
+
+
+# ---- push / sync ----------------------------------------------------------
+
+def push_close(project, token, number, status, proof, by=""):
+    """Write an offered proof on the ask, and close it only when a reviewer already judged the ticket the proof names.
+    Returns "closed", "offered", "rejected: <why>", or None while a host or the board does not answer."""
+    issue = get_issue(project, token, number)
+    verdict, kind, why = check_proof(project, proof, ask_names(project, token, issue))
+    if verdict == "unknown":
+        return None
+    if issue.get("state") == "closed":
+        return "closed"
+    if verdict == "no":
+        comment(project, token, number, "ledger: proof refused (%s): %s" % (why, proof))
+        return "rejected: " + why
+    body = set_header(set_header(issue.get("body") or "", "status", "review"), "proof", " ".join(proof.split()))
+    body = set_header(body, "proposed-by", "%s %s" % (by or "shell", status))
+    http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, number), {"body": body}, token=token)
+    if kind == "ticket" and finish(project, number, "script: a reviewer closed the ticket the proof names, and it names this ask"):
+        return "closed"
+    comment(project, token, number, "ledger: proof offered: %s\nA reviewer who did not do the work closes it: "
+            "ledger close %s --as-reviewer, or sends it back: ledger reopen %s --why ..." % (proof, id_for(project, number), id_for(project, number)))
+    return "offered"
+
+
+def reviewer_token():
+    """The reviewer login's token; it is only on the host that holds the file. None elsewhere."""
+    path = os.path.join(board.cfg_dir(), "merge-judge.env")
+    if (board.read_env_value(path, "FORGEJO_USER") or "") not in board.read_reviewers():
+        return None
+    return board.read_env_value(path, "FORGEJO_TOKEN")
+
+
+def finish(project, number, who):
+    """Close an ask in review, signed by the reviewer login. False when this host has no reviewer login."""
+    token = reviewer_token()
+    if token is None:
+        return False
+    issue = get_issue(project, token, number)
+    h = parse_header(issue.get("body"))
+    status = "refused" if h.get("proposed-by", "").endswith(" refused") else "done"
+    comment(project, token, number, "ledger: %s proof: %s\nreviewed: %s" % (status, h.get("proof", ""), who))
+    http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, number),
+              {"body": set_header(issue.get("body") or "", "status", status), "state": "closed"}, token=token)
+    return True
+
+
+def signed(project, token, number):
+    """True when the last close of this ask was written by a reviewer login and nothing reopened it since (a lead signs a reopen)."""
+    rows = [c for c in list_comments(project, token, number)
+            if re.match(r"ledger: (done|refused) proof:|ledger( sweep)?: reopened", c.get("body") or "")]
+    return bool(rows) and ((rows[-1].get("user") or {}).get("login") or "") in board.read_reviewers()
+
+
+def rewrite_closes(rows):
+    # `ledger close` appends without the sync lock; keep any row it added since this sync read the file.
+    key = lambda r: (str(r.get("ref")), str(r.get("ts")), str(r.get("proof")))
+    have = {key(r) for r in rows}
+    rows = rows + [r for r in read_jsonl(closes_path()) if key(r) not in have]
+    write_atomic(closes_path(), "".join(json.dumps(r) + "\n" for r in rows))
+
+
+def _sync_locked(projects):
+    unreached = set()
+    spool = read_jsonl(spool_path())
+    filed = read_json(filed_path(), {})
+    closes = read_jsonl(closes_path())
+    filed_changed = False
+    closes_changed = False
+    slow = time.monotonic() + conf_float("CLOSE_BUDGET_S", 20)  # looking up proofs may take ssh calls: past this they wait, so new asks are always filed
+    for project in projects:
+        token = token_for(project)
+        if token is None:
+            unreached.add(project)
+            continue
+        try:
+            ensure_labels(project, token)
+            for row in spool:
+                if row.get("project") != project:
+                    continue
+                sha = row.get("ask_sha", "")
+                if not sha or sha in filed:
+                    continue
+                known = find_source(project, token, row.get("source", ""))
+                if known:  # the same message reached another host, or was filed by hand
+                    filed[sha] = id_for(project, known)
+                    filed_changed = True
+                    continue
+                body = ask_body(project, "", row.get("asked") or now_iso(),
+                                "lead-%s" % project, "open", "", row.get("session", ""),
+                                row.get("host") or socket.gethostname(), sha, row.get("text", ""), row.get("source", ""))
+                # POINTER_ONLY: the ask text never leaves this host, not even in the title
+                title = ("ask: sha %s" % sha[:8]) if project in pointer_only() else ask_title(row.get("text", ""))
+                issue = create_issue(project, token, title, body, ["ledger/ask"])
+                filed[sha] = id_for(project, issue["number"])
+                filed_changed = True
+                write_atomic(filed_path(), json.dumps(filed))  # now: a hook that is cut off must not file it twice
+            for row in closes:
+                if row.get("synced") or time.monotonic() > slow:
+                    continue
+                resolved = resolve_ref(str(row.get("ref", "")), filed)
+                if not resolved or resolved[0] != project:
+                    continue
+                did = push_close(project, token, resolved[1], row.get("status", "done"),
+                                 row.get("proof", ""), row.get("by", ""))
+                if did is None:
+                    continue  # not checked yet: the next sync tries again
+                if did.startswith("rejected"):
+                    row["rejected"] = did[10:]
+                row["synced"] = True
+                closes_changed = True
+                rewrite_closes(closes)  # now, for the same reason
+            open_ids = {it["id"] for it in refresh_cache(project, token)}
+            # an ask of this host closed on the board from another host clears it here too.
+            checked = set()
+            seen_at = read_json(_p("remote-checked.json"), {})
+            if not isinstance(seen_at, dict):
+                seen_at = {}
+            seen_at = {k: v for k, v in seen_at.items() if isinstance(v, int)}
+            for row in reversed(spool):
+                sha = row.get("ask_sha", "")
+                fid = filed.get(sha)
+                pid = parse_id(fid or "")
+                if row.get("project") != project or not pid or fid in open_ids or fid in checked:
+                    continue
+                if is_closed(sha, fid, closes):
+                    continue
+                # one checked recently without proof waits 30 min, so older asks get their turn.
+                if epoch() - int(seen_at.get(fid, 0)) < 1800:
+                    continue
+                if len(checked) >= 10:  # bounded: 10 per project per sync, the rest on later syncs
+                    break
+                checked.add(fid)
+                seen_at[fid] = epoch()
+                try:
+                    issue = get_issue(project, token, pid[1])
+                except HTTPFail:  # a deleted or moved issue skips only this row
+                    continue
+                h = parse_header(issue.get("body"))
+                if issue.get("state") == "closed" and h.get("proof"):
+                    closes.append({"ref": fid, "status": h.get("status") or "done", "proof": h.get("proof"),
+                                   "ts": now_iso(), "synced": True, "source": "board"})
+                    closes_changed = True
+            if checked:
+                write_atomic(_p("remote-checked.json"), json.dumps(
+                    {k: v for k, v in seen_at.items() if epoch() - int(v) < 86400}))
+        except (Unreachable, HTTPFail):
+            unreached.add(project)
+            continue
+    if filed_changed:
+        write_atomic(filed_path(), json.dumps(filed))
+    if closes_changed:
+        rewrite_closes(closes)
+    return unreached
+
+
+def do_sync(projects, use_lock=True, wait=0.0):
+    """Sync projects. Returns the set of unreachable projects, or None when the lock could not
+    be taken within `wait` seconds (the `sync` command uses wait=0 and exits silently)."""
+    ensure_state()
+    lockfh = None
+    if use_lock:
+        lockfh = open(os.path.join(state_dir(), "sync.lock"), "a+")
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(lockfh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    lockfh.close()
+                    return None
+                time.sleep(0.05)
+    try:
+        return _sync_locked(projects)
+    finally:
+        if lockfh is not None:
+            lockfh.close()
+
+
+def sync_projects(args):
+    filed = read_json(filed_path(), {})
+    if args.project:
+        return [args.project]
+    if args.all:
+        return list(PROJECTS)
+    chosen = set()
+    for row in read_jsonl(spool_path()):
+        if row.get("project") in PROJECTS:
+            chosen.add(row["project"])
+    for row in read_jsonl(closes_path()):
+        if row.get("synced"):
+            continue
+        resolved = resolve_ref(str(row.get("ref", "")), filed)
+        if resolved:
+            chosen.add(resolved[0])
+    return sorted(chosen)
+
+
+# ---- commands -------------------------------------------------------------
+
+def read_stdin():
+    """Read all of stdin (fd 0) but never block forever on a pipe that stays open.
+
+    A hook or `ledger open` can inherit a pipe whose writer never closes it; a plain
+    sys.stdin.read() then hangs forever. Read raw bytes with select + os.read until EOF,
+    stopping at a total deadline of $LEDGER_STDIN_TIMEOUT seconds (default 2) and returning
+    what arrived (utf-8, errors="replace"); a deadline hit with nothing read returns "".
+    """
+    if sys.stdin is None or sys.stdin.closed:
+        return ""
+    try:
+        if sys.stdin.isatty():
+            return ""
+    except (ValueError, OSError):
+        return ""
+    try:
+        fd = sys.stdin.fileno()
+        deadline = time.time() + float(os.environ.get("LEDGER_STDIN_TIMEOUT", "2"))
+    except (ValueError, OSError, TypeError):
+        return ""
+    chunks = []
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError):
+            break
+        if not ready:
+            break
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def owner_messages(prompt):
+    """[(id, time, words)] of the owner's own messages when the prompt is a relay or a wake, and the text after the wrapper."""
+    if not CARRIER_RE.match(prompt):
+        return [], prompt
+    out = []
+    for tag, attrs, words in OWNER_MSG_RE.findall(prompt):
+        a = {k: v or w for k, v, w in ATTR_RE.findall(attrs)}
+        owner = a.get("author") == "user" if tag == "cited" else a.get("from") == "human" and a.get("trust") == "principal"
+        if owner and words.strip():
+            out.append((a.get("id") or a.get("message") or "", a.get("at") or a.get("sent-at") or "",
+                        html.unescape(words).strip()))
+    first = CARRIER_BLOCK_RE.search(prompt)
+    return out, CARRIER_BLOCK_RE.sub("", prompt[first.start():]) if first else ""
+
+
+def project_of_session(cwd):
+    """(project, mapped): a worktree counts as its main repository; an unknown folder goes to the main project, flagged."""
+    project = project_for(cwd)
+    if project is None and os.path.isdir(cwd):
+        try:
+            r = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                               capture_output=True, text=True, timeout=2, stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                project = project_for(os.path.dirname(r.stdout.strip()))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if project is None and pointer_only() and PRIVATE_DIR_RE.search(cwd):
+        return pointer_only()[0], False  # its words stay on this host (POINTER_ONLY), whatever the folder map misses
+    return (project, True) if project else (MAIN, False)
+
+
+def cmd_log(args):
+    raw = read_stdin()
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        return 0
+    messages, rest = owner_messages(str(data.get("prompt") or ""))
+    # A scripted run (entrypoint sdk*) types its own prompt, so only the server's owner tags count there.
+    sdk = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk") and os.environ.get("LEDGER_LOG_SDK") != "1"
+    if not sdk and not should_skip(rest):
+        messages.append(("", "", rest))
+    if not messages:
+        return 0
+    cwd = str(data.get("cwd") or "")
+    sid = str(data.get("session_id") or "")
+    project, mapped = project_of_session(cwd)
+    have = {(r.get("project"), r.get("ask_sha")) for r in read_jsonl(spool_path())}
+    sources = {r.get("source") for r in read_jsonl(spool_path())}
+    for source, asked, words in messages:
+        sha = hashlib.sha256((source or words).encode("utf-8")).hexdigest()
+        if (project, sha) in have or (source and source in sources):
+            continue
+        have.add((project, sha))
+        try:
+            asked = parse_iso(asked).strftime("%Y-%m-%dT%H:%M:%SZ") if asked else now_iso()
+        except ValueError:
+            asked = now_iso()
+        row = {"ask_sha": sha, "project": project, "session": sid, "host": socket.gethostname(),
+               "asked": asked, "cwd": cwd, "text": words}
+        if source:
+            row["source"] = source
+        append_jsonl(spool_path(), row)
+        if not mapped:
+            write_flag(sid, project, "unmapped-folder", cwd)
+    return 0
+
+
+def should_skip(prompt):
+    stripped = (prompt or "").strip()
+    if not stripped:
+        return True
+    for rx in SKIP_PATTERNS:
+        if rx.match(stripped):
+            return True
+    for pat in read_conf().get("_IGNORE_RE", []):
+        if not pat:
+            continue
+        try:
+            if re.match(pat, stripped, re.S):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def cmd_sync(args):
+    do_sync(sync_projects(args))
+    return 0
+
+
+def open_projects_from_args(args):
+    if args.project:
+        if args.project not in PROJECTS:
+            die("ledger: unknown project %s" % args.project, 2)
+        return list(PROJECTS) if args.project == MAIN else [args.project]
+    if not sys.stdin.isatty():
+        raw = read_stdin()
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            data = {}
+        cwd = str(data.get("cwd") or "") if isinstance(data, dict) else ""
+        # typed in a shell (stdin empty, not a tty): the shell's own directory names the project
+        cwd = cwd or os.getcwd()
+        project = project_for(cwd)
+        if project is None:
+            die("ledger: no project for %s; pass --project" % (cwd or "cwd"), 2)
+        return list(PROJECTS) if project == MAIN else [project]
+    project = project_for(os.getcwd())
+    if project is None:
+        die("ledger: no project for %s; pass --project" % os.getcwd(), 2)
+    return list(PROJECTS) if project == MAIN else [project]
+
+
+def open_line(projects, live):
+    unreached = False
+    if live:
+        for project in projects:
+            token = token_for(project)
+            if token is None:
+                unreached = True
+                continue
+            try:
+                refresh_cache(project, token)
+            except HTTPFail:
+                unreached = True
+            except Unreachable:
+                # one host serves every board repo: stop here so 6 timeouts never outlast the hook's
+                unreached = True
+                break
+    entries = []
+    filed = read_json(filed_path(), {})
+    closes = read_jsonl(closes_path())
+    for project in projects:
+        cache = read_json(cache_path(project), None)
+        for item in (cache or {}).get("items", []):
+            pid = parse_id(item.get("id", ""))
+            entries.append((pid[1] if pid else 0, item.get("id", "")))
+        for row in read_jsonl(spool_path()):
+            if row.get("project") != project:
+                continue
+            sha = row.get("ask_sha", "")
+            if not sha or sha in filed:
+                continue
+            if is_closed(sha, filed.get(sha), closes):
+                continue
+            entries.append((10 ** 9, "ask:" + sha[:8]))
+    entries.sort(key=lambda t: (t[0], t[1]))
+    total = len(entries)
+    if total == 0:
+        line = "0 open"
+    else:
+        shown = [e[1] for e in entries[:10]]
+        line = "%d open: %s" % (total, ", ".join(shown))
+        if total > 10:
+            line += ", +%d more" % (total - 10)
+    if live and unreached:
+        stamps = [read_json(cache_path(p), {}).get("fetched", "") for p in projects]
+        stamps = [s for s in stamps if s]
+        if stamps:
+            line += " (board unreachable, cache %sZ)" % hhmm(max(stamps))
+        else:
+            line += " (board unreachable, no cache)"
+    return line
+
+
+def cmd_open(args):
+    print(open_line(open_projects_from_args(args), args.live))
+    return 0
+
+
+def hook_json():
+    raw = read_stdin()
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def cmd_hook_start(args):
+    data = hook_json()
+    project = project_for(str(data.get("cwd") or ""))
+    if project is None:
+        return 0
+    projects = list(PROJECTS) if project == MAIN else [project]
+    print(open_line(projects, True))
+    return 0
+
+
+def cmd_topic(args):
+    if args.project not in PROJECTS:
+        die("ledger: unknown project %s" % args.project, 2)
+    token = token_for(args.project)
+    if token is None:
+        die("ledger: board unreachable for %s" % args.project, 2)
+    try:
+        if args.parent and not topic_exists(args.project, token, args.parent):
+            die("ledger: no parent topic %s" % args.parent, 2)
+        issue = create_issue(args.project, token, "topic: %s" % args.name,
+                             build_topic_body(args.project, args.parent), ["ledger/topic"])
+    except (Unreachable, HTTPFail) as e:
+        die("ledger: board unreachable for %s (%s)" % (args.project, e), 2)
+    print(id_for(args.project, issue["number"]))
+    return 0
+
+
+def cmd_add(args):
+    if args.project not in PROJECTS:
+        die("ledger: unknown project %s" % args.project, 2)
+    token = token_for(args.project)
+    if token is None:
+        die("ledger: board unreachable for %s" % args.project, 2)
+    try:
+        asked = parse_iso(args.asked).strftime("%Y-%m-%dT%H:%M:%SZ") if args.asked else now_iso()
+    except ValueError:
+        die("ledger: bad time %s" % args.asked, 2)
+    try:
+        if args.topic and not topic_exists(args.project, token, args.topic):
+            die("ledger: no topic %s" % args.topic, 2)
+        known = find_source(args.project, token, args.source)
+        if known:
+            print(id_for(args.project, known))
+            return 0
+        sha = hashlib.sha256((args.source or args.text).encode("utf-8")).hexdigest()
+        owner = args.owner or "lead-%s" % args.project
+        body = ask_body(args.project, args.topic or "", asked, owner, "open", "", os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
+                        socket.gethostname(), sha, args.text, args.source or "")
+        title = ("ask: sha %s" % sha[:8]) if args.project in pointer_only() else ask_title(args.text)
+        issue = create_issue(args.project, token, title, body, ["ledger/ask"])
+    except (Unreachable, HTTPFail) as e:
+        die("ledger: board unreachable for %s (%s)" % (args.project, e), 2)
+    filed = read_json(filed_path(), {})
+    filed[sha] = id_for(args.project, issue["number"])
+    write_atomic(filed_path(), json.dumps(filed))
+    print(filed[sha])
+    return 0
+
+
+def cmd_set(args):
+    pid = parse_id(args.id)
+    if not pid:
+        die("ledger: bad id %s" % args.id, 2)
+    project, number = pid
+    token = token_for(project)
+    if token is None:
+        die("ledger: board unreachable for %s" % project, 2)
+    try:
+        if args.topic and not topic_exists(project, token, args.topic):
+            die("ledger: no topic %s" % args.topic, 2)
+        issue = get_issue(project, token, number)
+        body = issue.get("body") or ""
+        if args.topic:
+            body = set_header(body, "topic", args.topic)
+        if args.owner:
+            body = set_header(body, "owner", args.owner)
+        http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, number),
+                  {"body": body}, token=token)
+    except (Unreachable, HTTPFail) as e:
+        die("ledger: board unreachable for %s (%s)" % (project, e), 2)
+    print(args.id)
+    return 0
+
+
+def gate_verdict(agent, project, number):
+    """The merge-gate agent's own verdict on this ask, read from its transcript by review-close, never from the caller."""
+    mod = importlib.machinery.SourceFileLoader("review_close", os.path.expanduser("~/bin/review-close")).load_module()
+    text = mod.transcript(agent)[2]
+    word, first, _ = mod.verdict(text, "%s#%d" % (project, number))
+    return word, first
+
+
+def close_as_reviewer(args, pid):
+    """A reviewer who did not do the work closes an ask whose proof was offered. The proof is looked up again first."""
+    project, number = pid
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if reviewer_token() is None:
+        die("ledger: the reviewer login is not on this host; run it on %s" % board.SITE["primary"], 2)
+    token = token_for(project)
+    if token is None:
+        die("ledger: board unreachable for %s" % project, 2)
+    try:
+        h = parse_header(get_issue(project, token, number).get("body"))
+        if h.get("status") != "review" or not h.get("proof"):
+            die("ledger: %s has no offered proof to review" % args.ref, 2)
+        if args.agent:
+            word, first = gate_verdict(args.agent, project, number)
+            if word != "CLOSE":
+                die("ledger: the reviewer sent it back: %s" % first, 2)
+            who = "merge-gate agent %s" % args.agent
+        elif not sid or sid in (h.get("session"), h.get("proposed-by", "").split(" ")[0]):
+            die("ledger: close refused: whoever did the work cannot review it. Another session does, or --agent <id> names "
+                "a merge-gate agent whose verdict says CLOSE %s#%d sha=.. live=.." % (project, number), 2)
+        else:
+            who = "session %s" % sid
+        verdict, _, why = check_proof(project, h["proof"])
+        if verdict != "ok":
+            die("ledger: close refused: proof is %s: %s" % ("not verifiable now" if verdict == "unknown" else "wrong", why), 2)
+        finish(project, number, who)
+    except (Unreachable, HTTPFail) as e:
+        die("ledger: board unreachable for %s (%s)" % (project, e), 2)
+    print("closed %s (reviewed by %s)" % (args.ref, who))
+    return 0
+
+
+def cmd_close(args):
+    ref = args.ref
+    if ref and ref.lower().startswith("ask:"):  # the Stop message names asks as ask:<sha8>
+        ref = ref[4:]
+    if not parse_id(ref) and not (ref and HEX_RE.match(ref)):
+        die("ledger: bad ref %s" % ref, 2)
+    filed = read_json(filed_path(), {})
+    pid = parse_id(ref) or resolve_ref(ref, filed)
+    if args.as_reviewer:
+        return close_as_reviewer(args, pid or die("ledger: %s is not on the board yet" % ref, 2))
+    if not args.proof:
+        refuse_proof()
+    status = "refused" if args.refused else "done"
+    if pid is None:
+        for row in read_jsonl(spool_path()):
+            if ref and str(row.get("ask_sha", "")).lower().startswith(ref.lower()):
+                pid = (row.get("project"), 0)
+                break
+    project = pid[0] if pid else ""
+    verdict, _, why = check_proof(project, args.proof)
+    if verdict == "no":
+        refuse_proof(why)
+    ensure_state()
+    append_jsonl(closes_path(), {"ref": ref, "status": status, "proof": args.proof, "ts": now_iso(), "synced": False,
+                                 "by": os.environ.get("CLAUDE_CODE_SESSION_ID", "")})
+    unreached = do_sync([project], wait=3.0) if project in PROJECTS else None
+    if unreached is None or project in unreached or verdict == "unknown":
+        print("offered %s (%s, queued: %s)" % (ref, status, why or "board unreachable"))
+        return 0
+    state = get_issue(project, token_for(project), pid[1]).get("state") if pid[1] else ""
+    if state == "closed":
+        print("closed %s (%s)" % (ref, status))
+    else:
+        print("offered %s (%s): it stays open until a reviewer closes it" % (ref, status))
+    return 0
+
+
+def cmd_collect(args):
+    """Take over the asks of hosts that hold no board login (COLLECT_HOSTS): their words stay in their own spool otherwise.
+    A host that is off is taken up again when it is back; an ask already here is not taken twice."""
+    ensure_state()
+    for host in read_conf().get("COLLECT_HOSTS", "").split():
+        try:
+            r = subprocess.run([os.environ.get("LEDGER_SSH", "ssh"), "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host,
+                                "cat .local/state/ledger/spool.jsonl"], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        have = {r_.get("ask_sha") for r_ in read_jsonl(spool_path())}
+        for line in r.stdout.splitlines() if r.returncode == 0 else []:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("project") in PROJECTS and row.get("ask_sha") and row["ask_sha"] not in have:
+                have.add(row["ask_sha"])
+                append_jsonl(spool_path(), row)
+                print("collected %s from %s" % (row["ask_sha"][:8], host))
+    return 0
+
+
+def cmd_reopen(args):
+    """Put an ask back to open with the reason: a close or an offered proof that was too early."""
+    pid = parse_id(args.ref) or die("ledger: bad id %s" % args.ref, 2)
+    project, number = pid
+    token = token_for(project)
+    try:
+        issue = get_issue(project, token, number)
+        if "ledger/ask" not in issue_label_names(issue):
+            die("ledger: %s is not an ask" % args.ref, 2)
+        old = parse_header(issue.get("body")).get("proof", "")
+        body = set_header(set_header(issue.get("body") or "", "status", "open"), "proof", "")
+        http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, number), {"body": body, "state": "open"}, token=token)
+        comment(project, token, number, "ledger: reopened: %s\nold proof: %s" % (args.why, old or "none"))
+    except (Unreachable, HTTPFail) as e:
+        die("ledger: board unreachable for %s (%s)" % (project, e), 2)
+    lock = open(os.path.join(state_dir(), "sync.lock"), "a+")  # a sync running now would write the old rows back
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    # A row marked open ends the local "closed" state here; other hosts learn it from the board's open list.
+    filed = read_json(filed_path(), {})
+    rows = [r for r in read_jsonl(closes_path()) if resolve_ref(str(r.get("ref", "")), filed) != pid]
+    write_atomic(closes_path(), "".join(json.dumps(r) + "\n" for r in rows))
+    print("reopened %s" % args.ref)
+    return 0
+
+
+def cmd_review(args):
+    """The asks whose proof waits for a reviewer: id, owner words, proof. One reading for the whole batch."""
+    for project in ([args.project] if args.project else PROJECTS):
+        token = token_for(project)
+        try:
+            for issue in list_issues(project, token, label="ledger/ask") if token else []:
+                h = parse_header(issue.get("body"))
+                if h.get("status") == "review":
+                    words = " ".join(ln[2:] for ln in (issue.get("body") or "").split("\n") if ln.startswith("> "))
+                    print("%s %s#%d asked %s by-session %s\n  words: %s\n  proof: %s" % (
+                        id_for(project, issue["number"]), project, issue["number"], h.get("asked"),
+                        h.get("proposed-by"), words[:1500], h.get("proof")))
+        except (Unreachable, HTTPFail) as e:
+            die("ledger: board unreachable for %s (%s)" % (project, e), 2)
+    return 0
+
+
+def cmd_stop_check(args):
+    data = hook_json()
+    sid = str(data.get("session_id") or "")
+    stop_active = bool(data.get("stop_hook_active"))
+    project = project_for(str(data.get("cwd") or "")) or ""
+    refs = unresolved_refs(sid)
+    path = blocks_path(sid)
+    if not refs:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return 0
+    key = hashlib.sha256("\n".join(sorted(refs)).encode("utf-8")).hexdigest()
+    state = read_json(path, {})
+    same = state.get("key") == key
+    n = int(state.get("n", 0)) if same else 0
+    max_blocks = conf_int("STOP_MAX_BLOCKS", 3)
+    if stop_active and same and n >= max_blocks:
+        write_flag(sid, project, "stop-cap", ", ".join(refs))
+        escalate_detached(refs)
+        return 0
+    n += 1
+    write_atomic(path, json.dumps({"key": key, "n": n}))
+    reason = ('ledger: close refused: %d ask(s) without proof: %s. Close each with: '
+              'ledger close %s --proof <project#n|sha|path|"answered: ..."|"refused: ...">, or keep working.'
+              % (len(refs), ", ".join(refs), refs[0]))
+    print(json.dumps({"decision": "block", "reason": reason}))
+    return 0
+
+
+def cmd_session_end(args):
+    data = hook_json()
+    sid = str(data.get("session_id") or "")
+    project = project_for(str(data.get("cwd") or "")) or ""
+    refs = unresolved_refs(sid)
+    for ref in refs:
+        write_flag(sid, project, "session-end-unproven", ref)
+    escalate_detached(refs)
+    return 0
+
+
+def escalate_detached(refs):
+    """A session that stops or ends with an ask unproven hands it to its lead at once.
+    Detached, so the hook returns at once and never waits on the board."""
+    if not refs:
+        return
+    try:
+        subprocess.Popen(["timeout", "90", sys.executable, os.path.abspath(__file__), "escalate", "--refs",
+                          ",".join(refs)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
+
+
+# ---- sweep ----------------------------------------------------------------
+
+def updated_dt(issue):
+    try:
+        return parse_iso(issue.get("updated_at") or "")
+    except (ValueError, TypeError):
+        return None
+
+
+def sweep_project(project, token, marks=None):
+    """Failure lines for one project. Asks that still need the ledger/no-topic marker go into marks
+    (issue number, label id); cmd_sweep adds them only after the findings are printed and saved."""
+    topics = list_issues(project, token, label="ledger/topic", state="all")
+    asks = list_issues(project, token, label="ledger/ask", state="all")
+    label_ids = ensure_labels(project, token)
+    topic_ids = {id_for(project, t["number"]) for t in topics}
+    failures = []
+    # Closes from STRICT_FROM on need a reviewer's signature; the older ones are audited, not reopened in a flood.
+    # Three days back is enough: a sweep runs every few hours, and each check reads the comments of one ask.
+    try:
+        since = max(parse_iso(read_conf().get("STRICT_FROM") or "9999-01-01T00:00:00Z"), now() - datetime.timedelta(days=3))
+    except ValueError:
+        failures.append("%s STRICT_FROM in ledger.conf is no time, closes are not checked for a reviewer" % project)
+        since = parse_iso("9999-01-01T00:00:00Z")
+    for issue in asks:
+        aid = id_for(project, issue["number"])
+        h = parse_header(issue.get("body"))
+        topic = h.get("topic", "")
+        status = h.get("status", "open")
+        proof = h.get("proof", "")
+        state = issue.get("state", "open")
+        names = issue_label_names(issue)
+        no_topic = (not topic) or (topic not in topic_ids)
+        no_proof = (state == "closed" or status in ("done", "refused")) and not valid_proof(proof)
+        if no_proof and state == "closed" and signed(project, token, issue["number"]):
+            no_proof = False  # a ticket, "answered: ..", a file on another host: the reviewer looked it up
+        why = "without proof"
+        if state == "closed" and since <= parse_iso(issue.get("closed_at") or "1970-01-01T00:00:00Z") and not signed(project, token, issue["number"]):
+            no_proof, why = True, "not by a reviewer"  # an old ledger, or a close by hand on the board
+        elif no_proof and state == "closed" and re.search(r"/home/[a-z]+/", proof):
+            verdict = check_proof(project, proof)[0]  # the file may be on another host
+            no_proof = verdict == "no"
+            if verdict == "unknown":
+                failures.append("%s UNKNOWN proof on a host that does not answer" % aid)
+        if no_topic:
+            # ledger/no-topic records that a sweep reported this ask; a closed one is then not re-reported on every
+            # sweep. Open asks with no topic are reported every time.
+            if not ("ledger/no-topic" in names and state == "closed"):
+                failures.append("%s NO-TOPIC %s" % (aid, topic or "topic unset"))
+            if "ledger/refused" not in names:
+                names = names + ["ledger/refused"]
+                set_issue_labels(project, token, issue, names, label_ids)
+                comment(project, token, issue["number"], "ledger sweep: refused, no topic")
+        if no_proof:
+            detail = "closed " + why if state == "closed" else "status %s without proof" % status
+            failures.append("%s NO-PROOF %s" % (aid, detail))
+            body = set_header(issue.get("body") or "", "status", "open")
+            http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, issue["number"]),
+                      {"body": body, "state": "open"}, token=token)
+            if "ledger/refused" not in names:
+                names = names + ["ledger/refused"]
+                set_issue_labels(project, token, issue, names, label_ids)
+            comment(project, token, issue["number"], "ledger sweep: reopened, closed " + why)
+        drop = set()
+        if not no_topic:
+            drop.add("ledger/no-topic")
+            if proof and not no_proof:
+                drop.add("ledger/refused")
+        for name in sorted(drop & set(names)):
+            if label_ids.get(name) is not None:
+                remove_issue_label(project, token, issue["number"], label_ids[name])
+        if no_topic and "ledger/no-topic" not in names and marks is not None:
+            marks.append((issue["number"], label_ids.get("ledger/no-topic")))
+    try:
+        done, esc_fail = escalate_asks(project, token, asks, label_ids)
+        failures.extend(esc_fail)
+        for aid in done:
+            print("%s ESCALATED to the %s lead as a p0 board ticket" % (aid, project))
+    except (Unreachable, HTTPFail) as exc:
+        failures.append("%s ESCALATE-FAILED %s" % (project, str(exc)[:120]))
+    for issue in topics:
+        h = parse_header(issue.get("body"))
+        parent = h.get("parent", "")
+        if parent and parent not in topic_ids:
+            failures.append("%s BAD-PARENT %s" % (id_for(project, issue["number"]), parent))
+    stale = conf_float("STALE_HOURS", 48.0)
+    for issue in topics:
+        h = parse_header(issue.get("body"))
+        if h.get("status") != "open":
+            continue
+        tid = id_for(project, issue["number"])
+        open_asks = [a for a in asks
+                     if a.get("state") == "open" and parse_header(a.get("body")).get("topic") == tid]
+        if not open_asks:
+            continue
+        times = [t for t in ([updated_dt(issue)] + [updated_dt(a) for a in open_asks]) if t]
+        if not times:
+            continue
+        age = (now() - max(times)).total_seconds() / 3600.0
+        if age > stale:
+            failures.append("%s STALE no update for %dh" % (tid, int(age)))
+    return failures
+
+
+def escalate_asks(project, token, asks, label_ids, force=()):
+    """An open ask with no proof ESCALATE_HOURS after it was asked becomes one p0 ready
+    defect for the project's lead, so `board next` hands it out first; it closes when the ask is closed."""
+    hours = conf_float("ESCALATE_HOURS", 2.0)
+    room = conf_int("ESCALATE_MAX", 10)
+    open_esc, recent = {}, set()
+    for e in list_issues(project, token, label="ledger/escalation", state="all"):
+        m = ESC_ASK_RE.search(e.get("body") or "")
+        if not m:
+            continue
+        if e.get("state") == "open":
+            keep = open_esc.get(m.group(1))
+            if keep is None or e["number"] < keep["number"]:
+                open_esc[m.group(1)] = e
+                keep, e = e, keep
+            if e is not None:
+                # two hosts filed in the same moment. Every host keeps the lowest number and
+                # closes the others, so they converge on one ticket whatever order they run in.
+                try:
+                    http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, e["number"]),
+                              {"state": "closed", "title": "(duplicate) " + (e.get("title") or "")}, token=token)
+                    comment(project, token, e["number"], "ledger: duplicate of #%d for %s, closed"
+                            % (keep["number"], m.group(1)))
+                except (Unreachable, HTTPFail):
+                    pass  # the next run closes it
+        elif "(duplicate)" in (e.get("title") or ""):
+            continue
+        else:
+            # A lead closed it while the ask stayed open: file it again, at most once per ESCALATE_HOURS.
+            u = updated_dt(e)
+            if u and (now() - u).total_seconds() / 3600.0 < hours:
+                recent.add(m.group(1))
+    missing = [n for n in ("status/ready", "prio/p0") if label_ids.get(n) is None]
+    done, failures, waiting = [], [], []
+    for issue in asks:
+        aid = id_for(project, issue["number"])
+        h = parse_header(issue.get("body"))
+        esc = open_esc.get(aid)
+        if issue.get("state") == "closed" and h.get("proof"):
+            if esc is not None:
+                comment(project, token, esc["number"], "ledger: %s closed with proof %s" % (aid, h.get("proof")))
+                http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, esc["number"]),
+                          {"state": "closed"}, token=token)
+            continue
+        if issue.get("state") == "open" and h.get("status") == "review":
+            try:
+                if re.search(r"[a-z]#\d", h.get("proof", "")) and check_proof(project, h["proof"], ask_names(project, token, issue))[:2] == ("ok", "ticket") and \
+                        finish(project, issue["number"], "script: a reviewer closed the ticket the proof names, and it names this ask"):
+                    continue  # the next run closes its ticket
+            except (Unreachable, HTTPFail):
+                pass
+            waiting.append("%s: %s" % (aid, h.get("proof", "")))
+            if esc is None:
+                continue  # the one review ticket below carries it
+        if issue.get("state") == "open" and esc is not None:
+            raise_again(project, token, esc, aid, h, label_ids)
+        if issue.get("state") != "open" or esc is not None or aid in recent:
+            continue
+        try:
+            age = (now() - parse_iso(h.get("asked") or issue.get("created_at") or "")).total_seconds() / 3600.0
+        except (ValueError, TypeError):
+            failures.append("%s NO-ASKED cannot read when it was asked, not escalated" % aid)
+            continue
+        if age < hours and aid not in force:
+            continue
+        if missing:
+            # Without them the ticket would sit at p2 or todo, where no lead pulls it: report, file nothing.
+            failures.append("%s ESCALATE-FAILED board labels missing: %s" % (project, ", ".join(missing)))
+            break
+        if len(done) >= room:
+            failures.append("%s ESCALATE-CAP more than %d asks to escalate this sweep" % (aid, room))
+            continue
+        if project in pointer_only():
+            text = "text: local spool on %s, ask-sha %s" % (h.get("host", "?"), h.get("ask-sha", "?"))
+        else:
+            quoted = [ln[2:] for ln in (issue.get("body") or "").split("\n") if ln.startswith("> ")]
+            text = "owner words: %s" % " ".join(quoted)[:600]
+        why = ("its session stopped or ended without proof" if aid in force
+               else "it has no proof %g min after it was asked" % (hours * 60))
+        payload = ("Owner ask %s (asked %s on %s, session %s): %s. %s. Do it, or record why not, "
+                   "then: ledger close %s --proof <sha|path|\"answered: ...\"|\"refused: ...\">. This ticket closes "
+                   "itself once the ask is closed with proof; closing only this ticket brings it back at the next sweep." % (aid, h.get("asked", "?"), h.get("host", "?"),
+                                                                  h.get("session", "?"), why, text, aid))
+        body = "\n".join(["from: %s" % project, "to: %s" % project, "type: defect", "status: ready", "due: -",
+                          "payload: %s" % payload, "ask: %s" % aid])
+        names = ["ledger/escalation", "status/ready", "type/defect", "prio/p0", "from/" + project]
+        ids = [label_ids[n] for n in names if label_ids.get(n) is not None]
+        # Re-check just before filing: another run (a Stop and a SessionEnd, or another host) may have filed it.
+        if any(ESC_ASK_RE.search(e.get("body") or "") and ESC_ASK_RE.search(e.get("body") or "").group(1) == aid
+               for e in list_issues(project, token, label="ledger/escalation", state="open")):
+            continue
+        http_json("POST", "/repos/%s/%s/issues" % (ORG, project),
+                  {"title": "OWNER ASK %s unproven: %s" % (aid, issue.get("title", "")[5:65]),
+                   "body": body, "labels": ids}, token=token)
+        done.append(aid)
+    review_ticket(project, token, waiting, label_ids)
+    return done, failures
+
+
+def raise_again(project, token, esc, aid, h, label_ids):
+    """An open ask comes back to its lead every RAISE_HOURS until it is closed, whatever its ticket's status."""
+    last = (ESC_RAISED_RE.findall(esc.get("body") or "") or [""])[-1]
+    try:
+        t = parse_iso(last or esc.get("created_at") or h.get("asked") or "")
+        asked = parse_iso(h.get("asked") or "")
+    except (ValueError, TypeError):
+        t = asked = None
+    if t and (now() - t).total_seconds() / 3600.0 < conf_float("RAISE_HOURS", 24.0):
+        return
+    days = " after %.1f days" % ((now() - asked).total_seconds() / 86400.0) if asked else ""
+    body = ESC_RAISED_RE.sub("", esc.get("body") or "").rstrip("\n") + "\nraised: %s" % now_iso()
+    body = re.sub(r"^status: .*$", "status: ready", body, count=1, flags=re.M)
+    http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, esc["number"]), {"body": body}, token=token)
+    names = [n for n in issue_label_names(esc) if not n.startswith("status/")] + ["status/ready"]
+    set_issue_labels(project, token, esc, names, label_ids)
+    comment(project, token, esc["number"], "ledger: %s is still open%s, raised again" % (aid, days))
+
+
+def review_ticket(project, token, waiting, label_ids):
+    """One ticket per project holds every ask that waits for a reviewer, so one reading handles the batch."""
+    old = [i for i in list_issues(project, token, label="ledger/review", state="all") if i.get("title") == REVIEW_TITLE]
+    ticket = old[0] if old else None
+    if not waiting:
+        if ticket and ticket.get("state") == "open":
+            http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, ticket["number"]), {"state": "closed"}, token=token)
+        return
+    body = "\n".join(["from: %s" % project, "to: %s" % project, "type: story", "status: ready", "due: -",
+                      "payload: Each ask below has a proof but no reviewer yet. `ledger review --project %s` prints the owner's words. A session "
+                      "that did not do the work, or a merge-gate agent, judges whether the proof shows what the owner asked for, "
+                      "then on %s: ledger close ID --as-reviewer [--agent AGENT], or ledger reopen ID --why \"...\". This "
+                      "ticket closes itself when the list is empty." % (project, board.SITE["primary"])] + ["- " + w for w in sorted(waiting)])
+    if ticket is None:
+        names = ["ledger/review", "status/ready", "type/story", "prio/p1", "from/" + project]
+        http_json("POST", "/repos/%s/%s/issues" % (ORG, project),
+                  {"title": REVIEW_TITLE, "body": body, "labels": [label_ids[n] for n in names if label_ids.get(n) is not None]}, token=token)
+    elif ticket.get("state") != "open" or sorted(re.findall(r"^- .*$", ticket.get("body") or "", re.M)) != ["- " + w for w in sorted(waiting)]:
+        http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, ticket["number"]), {"body": body, "state": "open"}, token=token)
+
+
+def escalate_lock():
+    """One escalation run per host at a time (waits up to 30 s); None when it cannot be taken."""
+    ensure_state()
+    fh = open(os.path.join(state_dir(), "escalate.lock"), "a+")
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                return None
+            time.sleep(0.1)
+
+
+def cmd_escalate(args):
+    lock = escalate_lock()
+    if lock is None:
+        print("ledger: escalate busy, skipped")
+        return 0
+    try:
+        return _escalate(args)
+    finally:
+        lock.close()
+
+
+def _escalate(args):
+    """Only the escalation step, for every timer tick; the full sweep keeps its own cadence."""
+    projects = [args.project] if args.project else list(PROJECTS)
+    force = set()
+    if args.refs:
+        # File this host's unfiled asks and pull remote closes first, then name each ref by its board id.
+        refs = [r.strip() for r in args.refs.split(",") if r.strip()]
+        want = set()
+        for r in refs:
+            if r.startswith("ask:"):
+                for row in read_jsonl(spool_path()):
+                    if str(row.get("ask_sha", "")).startswith(r[4:]):
+                        want.add(row.get("project"))
+            elif parse_id(r):
+                want.add(parse_id(r)[0])
+        unreached = do_sync([p for p in want if p in PROJECTS], wait=20.0)
+        if unreached is None:  # closes may be stale: leave it to the next timer run, never force on old state
+            print("ledger: escalate skipped, sync busy")
+            return 0
+        filed = read_json(filed_path(), {})
+        closes = read_jsonl(closes_path())
+        for r in refs:
+            pid = parse_id(r) or resolve_ref(r[4:] if r.startswith("ask:") else r, filed)
+            if pid is None:
+                continue
+            aid = id_for(pid[0], pid[1])
+            sha = next((k for k, v in filed.items() if v == aid), "")
+            if not is_closed(sha, aid, closes):
+                force.add(aid)
+        projects = sorted({PREFIX_OF[a.split("-")[0]] for a in force})
+    rc = 0
+    for project in projects:
+        token = token_for(project)
+        if token is None:
+            rc = 2
+            continue
+        try:
+            asks = list_issues(project, token, label="ledger/ask", state="all")
+            done, fails = escalate_asks(project, token, asks, ensure_labels(project, token), force)
+        except (Unreachable, HTTPFail) as exc:
+            print("%s ESCALATE-FAILED %s" % (project, str(exc)[:120]))
+            rc = 2
+            continue
+        for aid in done:
+            print("%s ESCALATED to the %s lead as a p0 board ticket" % (aid, project))
+        for line in fails:
+            print(line)
+    return rc
+
+
+def report_ticket(project, token, failures):
+    open_refused = list_issues(project, token, label="ledger/refused", state="open")
+    ticket = None
+    for issue in open_refused:
+        if issue.get("title") == "ledger sweep failures":
+            ticket = issue
+            break
+    if failures:
+        payload = "\n".join(failures)
+        if ticket is None:
+            body = "type: defect\nstatus: ready\npayload: %s" % payload
+            create_issue(project, token, "ledger sweep failures", body, ["ledger/refused"])
+        else:
+            sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            if sha != read_text(report_sha_path(project)).strip():
+                comment(project, token, ticket["number"], payload)
+                write_text(report_sha_path(project), sha)
+    elif ticket is not None:
+        comment(project, token, ticket["number"], "ledger sweep: clean")
+        http_json("PATCH", "/repos/%s/%s/issues/%d" % (ORG, project, ticket["number"]),
+                  {"state": "closed"}, token=token)
+
+
+def cmd_sweep(args):
+    if args.project:
+        if args.project not in PROJECTS:
+            die("ledger: unknown project %s" % args.project, 2)
+        projects = [args.project]
+    else:
+        projects = list(PROJECTS)
+    reached = {}
+    marks = {}
+    tokens = {}
+    unreached = set()
+    for project in projects:
+        token = token_for(project)
+        if token is None:
+            unreached.add(project)
+            continue
+        tokens[project] = token
+        try:
+            reached[project] = sweep_project(project, token, marks.setdefault(project, []))
+        except (Unreachable, HTTPFail):
+            unreached.add(project)
+    lines = []
+    for project in projects:
+        lines.extend(reached.get(project, []))
+    for line in lines:
+        print(line)
+    saved = write_text(_p("sweep-last.txt"), "".join(l + "\n" for l in lines))
+    # Only now, with the findings printed and saved, mark the no-topic asks as reported.
+    # No save, or a failed add, leaves the marker off, so the ask is reported again: never silenced unreported.
+    for project in (reached if saved else []):
+        for number, label_id in marks.get(project, []):
+            if label_id is None:
+                continue
+            try:
+                add_issue_label(project, tokens[project], number, label_id)
+            except (Unreachable, HTTPFail):
+                pass
+    if not unreached:
+        write_text(_p("sweep-ok"), str(epoch()))
+    if args.report:
+        for project in projects:
+            if project in unreached:
+                continue
+            try:
+                report_ticket(project, tokens[project], reached.get(project, []))
+            except (Unreachable, HTTPFail):
+                pass
+    if unreached:
+        return 2
+    return 1 if lines else 0
+
+
+# ---- argparse / main ------------------------------------------------------
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="ledger", description="the fleet open-ask ledger")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("log")
+
+    s = sub.add_parser("sync")
+    s.add_argument("--project")
+    s.add_argument("--all", action="store_true")
+
+    o = sub.add_parser("open")
+    o.add_argument("--project")
+    o.add_argument("--live", action="store_true")
+
+    sub.add_parser("hook-start")
+
+    t = sub.add_parser("topic")
+    t.add_argument("name")
+    t.add_argument("--parent")
+    t.add_argument("--project", required=True)
+
+    a = sub.add_parser("add")
+    a.add_argument("text")
+    a.add_argument("--topic")
+    a.add_argument("--asked", help="when the owner wrote it, ISO time")
+    a.add_argument("--source", default="", help="the owner's message id; the same id is filed once")
+    a.add_argument("--project", required=True)
+    a.add_argument("--owner")
+
+    sub.add_parser("collect")
+
+    st = sub.add_parser("set")
+    st.add_argument("id")
+    st.add_argument("--topic")
+    st.add_argument("--owner")
+
+    c = sub.add_parser("close", description="Offer proof for an ask, or close it as a reviewer.")
+    c.add_argument("ref")
+    c.add_argument("--proof", help=PROOF_HELP.replace("%", "%%"))
+    c.add_argument("--as-reviewer", action="store_true", help="close an ask whose proof was offered by someone else (on %s)" % board.SITE["primary"])
+    c.add_argument("--agent", help="with --as-reviewer: the merge-gate agent whose verdict it is")
+    c.add_argument("--refused", action="store_true")
+
+    ro = sub.add_parser("reopen")
+    ro.add_argument("ref")
+    ro.add_argument("--why", required=True)
+
+    rv = sub.add_parser("review")
+    rv.add_argument("--project")
+
+    e = sub.add_parser("escalate")
+    e.add_argument("--project")
+    e.add_argument("--all", action="store_true")
+    e.add_argument("--refs")
+
+    sub.add_parser("stop-check")
+    sub.add_parser("session-end")
+
+    w = sub.add_parser("sweep")
+    w.add_argument("--project")
+    w.add_argument("--all", action="store_true")
+    w.add_argument("--report", action="store_true")
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    handlers = {"log": cmd_log, "sync": cmd_sync, "open": cmd_open,
+                "hook-start": cmd_hook_start, "topic": cmd_topic, "add": cmd_add,
+                "set": cmd_set, "close": cmd_close, "stop-check": cmd_stop_check,
+                "session-end": cmd_session_end, "sweep": cmd_sweep,
+                "escalate": cmd_escalate, "reopen": cmd_reopen, "collect": cmd_collect, "review": cmd_review}
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

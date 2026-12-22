@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""ledger-cloud: the ledger from a cloud session, through the fleet-queue beside this script.
+
+  ledger-cloud add "TEXT" --project P --source ID --asked TIME
+  ledger-cloud open --project P
+  ledger-cloud close ID --proof PROOF
+
+Every command is one fleet-queue call; its output and exit code are passed on.
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ledger-cloud", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    add = sub.add_parser("add")
+    add.add_argument("text")
+    add.add_argument("--project", required=True)
+    add.add_argument("--source", required=True)
+    add.add_argument("--asked", required=True)
+    op = sub.add_parser("open")
+    op.add_argument("--project", required=True)
+    close = sub.add_parser("close")
+    close.add_argument("id")
+    close.add_argument("--proof", required=True)
+    args = p.parse_args()
+    if not os.environ.get("FLEET_QUEUE_KEY"):
+        sys.stderr.write("ledger-cloud: no FLEET_QUEUE_KEY\n")
+        return 2
+    queue = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fleet-queue")
+    if args.cmd == "add":
+        call = ["send", "ask", "--project", args.project, "--source", args.source, "--asked", args.asked, "--text", args.text]
+    elif args.cmd == "open":
+        call = ["read", "--ticket", args.project + "/asks"]
+    else:
+        call = ["send", "proof", "--ask", args.id, "--proof", args.proof]
+    return subprocess.call([sys.executable, queue] + call)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

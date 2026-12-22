@@ -1,0 +1,14 @@
+{
+  "name": "fleet-ledger",
+  "description": "The fleet open-ask ledger plugin.",
+  "owner": {
+    "name": "fleet-ledger"
+  },
+  "plugins": [
+    {
+      "name": "fleet-ledger",
+      "source": "./",
+      "description": "Open-ask ledger: logs owner asks, refuses session close while an ask lacks proof"
+    }
+  ]
+}

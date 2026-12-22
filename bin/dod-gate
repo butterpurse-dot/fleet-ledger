@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""dod-gate: Definition-of-Done gate for a board ticket.
+
+Usage: dod-gate [--proof TEXT] <project>#<n>
+
+One line per check (`a AC`, `b EVIDENCE`, `c MERGED`, `d REVIEW`): `PASS` or `FAIL <reason>`, then
+`GATE PASS` (exit 0), `GATE FAIL` (exit 1), `GATE EXEMPT <why>` (exit 0) or `GATE ERROR <why>` (exit 2, fail closed).
+
+  a. body (or a later comment, for a ticket filed without them) has acceptance lines `- P1: ...`, `- N1: ...`, `- E1: ...`; story/defect need all three letters, task needs a P
+  b. every AC id has a comment line `AC <id> PASS <sha or existing absolute path>`
+  c. the last `done:`/`proof:` comment (or --proof, used by `board done` before it writes) holds a sha that is an
+     ancestor of a ref listed for the project in dod-repos.tsv; body line `code: no` accepts an existing path instead
+     (the acceptance lines and `code: no` may also come in a comment, for a ticket filed without them)
+  d. a comment line `review: MERGE opus|fable <verdict path or sha>`; label `critical` or body `critical: yes` also needs
+     fable, or `review: MERGE astra ..` while the owner has Fable paused
+  e. review and close are authored by configured reviewers; AC PASS evidence is authored by builders
+  f. a reviewer live: line names an existing absolute path and, for code, a sha matching the proof
+A duplicate closes with a comment line `duplicate: <project>#<n>` naming another real ticket; nothing else is asked of it.
+A project may have several rows in dod-repos.tsv: the sha must be on a mapped ref of one of them. Only git's own answer
+"not an ancestor", or a commit no mapped repo has after one fetch, is a FAIL; a bad folder or ref is GATE ERROR.
+A repo or a proof path may live on another fleet host: dod-repos.tsv takes `host:/dir`, and a /home/<user> path is looked up
+on that user's host over ssh. An unreachable host is GATE ERROR, never a pass and never a reopen.
+Exempt: body line starting `ledger:`, the ledger's own tickets (its labels), or ticket type `question`.
+"""
+import os
+import re
+import shlex
+import subprocess
+import sys
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SHA_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{7,40}(?![0-9A-Za-z])")
+HOME_HOST = {}
+
+
+def home_host(login):
+    """The machine that holds a login's home folder, from the site file (read once)."""
+    if not HOME_HOST:
+        HOME_HOST.update(load_board().SITE["home_hosts"])
+    return HOME_HOST.get(login)
+
+
+AC_RE = re.compile(r"^\s*[-*]\s*([PNE])(\d+)\s*:", re.M)
+
+
+def ticket_type(body, labels):
+    """Return the ticket type from its body schema line, else its type/ label."""
+    m = re.search(r"^type:\s*(\S+)", body, re.M)
+    if m:
+        return m.group(1).lower()
+    return next((l[5:].lower() for l in labels if l.startswith("type/")), "")
+
+
+def comment_lines(comments, pattern):
+    """Yield the match for every comment line matching pattern, oldest first."""
+    for c in comments:
+        for line in (c.get("body") or "").splitlines():
+            m = re.match(pattern, line.strip(), re.I)
+            if m:
+                yield m
+
+
+def author_lines(comments, pattern):
+    """Yield (author login, match) for matching comment lines, oldest first."""
+    for comment in comments:
+        login = (comment.get("user") or {}).get("login") or ""
+        for match in comment_lines([comment], pattern):
+            yield login, match
+
+
+def check_closer(comments, reviewers, proof):
+    """e: require reviewer review and close, and keep reviewer authors out of AC evidence."""
+    reviews = author_lines(comments, r"review:\s*MERGE\s+(opus|fable|astra)\s+\S+")
+    if not any(login in reviewers for login, _ in reviews):
+        return "no reviewer-authored `review: MERGE opus|fable|astra <ref>` line"
+    if any(login in reviewers for login, _ in author_lines(comments, r"AC\s+\S+\s+PASS\b")):
+        return "reviewer authored AC PASS evidence"
+    if proof is None:
+        done = list(author_lines(comments, r"done:\s*(.*)$"))
+        if not done or done[-1][0] not in reviewers:
+            return "last done: comment is not authored by a reviewer"
+    return None
+
+
+def check_live(body, comments, proof, reviewers):
+    """f: require reviewer live evidence with a path and, for code, a matching proof sha."""
+    if proof is None:
+        previous = list(comment_lines(comments, r"(?:done|proof):\s*(.+)$"))
+        proof = previous[-1].group(1) if previous else ""
+    shas = [sha.lower() for sha in SHA_RE.findall(proof)]
+    for login, match in author_lines(comments, r"live:\s*(.+)$"):
+        if login not in reviewers or not existing_path(match.group(1)):
+            continue
+        if no_code(body, comments):
+            return None
+        live_shas = [sha.lower() for sha in SHA_RE.findall(match.group(1))]
+        if any(a.startswith(b) or b.startswith(a) for a in shas for b in live_shas):
+            return None
+    return "no reviewer live: line with an existing absolute path and matching proof sha (unless code: no)"
+
+
+def load_repos(project, path=None):
+    """Return [(git dir, [refs])], one per row of the project; an unreadable file raises (GATE ERROR, never a FAIL)."""
+    rows = []
+    with open(path or os.path.join(HERE, "dod-repos.tsv")) as fh:
+        for line in fh:
+            p = line.rstrip("\n").split("\t")
+            if len(p) >= 3 and p[0] == project and not line.startswith("#"):
+                rows.append((p[1], [r.strip() for r in p[2].split(",") if r.strip()]))
+    return rows
+
+
+def on_host(host, argv):
+    """Run argv on a fleet host over ssh; a host that does not answer raises (GATE ERROR, not FAIL)."""
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host, shlex.join(argv)],
+                       capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+    if r.returncode == 255:
+        raise RuntimeError("%s does not answer" % host)
+    return r
+
+
+def is_ancestor(git_dir, sha, refs):
+    """True when sha is an ancestor of any ref (git merge-base --is-ancestor); git_dir may be host:/dir."""
+    host, _, path = git_dir.rpartition(":")
+    here = any(os.path.exists(os.path.join(path, f)) for f in (".git", "HEAD"))  # a bare folder is no repo
+    if not here and not host:
+        raise RuntimeError("no repo folder %s here" % path)
+
+    def git(*args):
+        argv = ["git", "-C", path, *args]
+        return (subprocess.run(argv, capture_output=True, timeout=30) if here else on_host(host, argv)).returncode
+
+    answers = [git("merge-base", "--is-ancestor", sha, ref) for ref in refs]
+    if 0 in answers:
+        return True
+    unfetched = [remote for remote in sorted({ref.split("/")[0] for ref in refs if "/" in ref})
+                 if git("fetch", "-q", remote) != 0]  # a merge made elsewhere may not be here yet
+    for ref in refs:
+        rc = git("merge-base", "--is-ancestor", sha, ref)
+        if rc == 0:
+            return True
+        if rc != 1 and git("rev-parse", "-q", "--verify", ref + "^{commit}") != 0:
+            raise RuntimeError("cannot read ref %s in %s" % (ref, git_dir))
+    if unfetched:  # the merge may be on the remote we could not ask
+        raise RuntimeError("cannot fetch %s in %s" % (", ".join(unfetched), git_dir))
+    return False  # git said no, or no such commit in this repo
+
+
+def existing_path(text):
+    """Return the first absolute path in text that exists, else None."""
+    for tok in re.findall(r"/[^\s]+", text):
+        tok = tok.rstrip(".,;:)\"'")
+        if os.path.exists(tok):
+            return tok
+        m = re.match(r"/home/([a-z]+)/", tok)
+        host = home_host(m.group(1)) if m else None
+        if host and os.path.expanduser("~") != "/home/" + m.group(1) and on_host(host, ["test", "-e", tok]).returncode == 0:
+            return tok
+    return None
+
+
+def check_ac(body, typ):
+    """a: acceptance lines present; returns (ids, reason or None)."""
+    ids = {m.group(1) + m.group(2) for m in AC_RE.finditer(body)}
+    need = "P" if typ == "task" else "PNE"
+    miss = [l + "1" for l in need if not any(i[0] == l for i in ids)]
+    return ids, ("missing acceptance lines: " + ", ".join(miss) if miss else None)
+
+
+def check_evidence(ids, comments):
+    """b: every AC id has `AC <id> PASS <sha|existing path>`; returns reason or None."""
+    bad = []
+    for i in sorted(ids, key=lambda x: (x[0], int(x[1:]))):
+        ok = False
+        for m in comment_lines(comments, r"AC\s+%s\s+PASS\s+(.+)$" % i):
+            ok = ok or bool(SHA_RE.search(m.group(1))) or bool(existing_path(m.group(1)))
+        if not ok:
+            bad.append(i)
+    return "no `AC <id> PASS <sha|path>` comment for " + ", ".join(bad) if bad else None
+
+
+def no_code(body, comments):
+    """Who said `code: no`: "the body", a comment's author, or None."""
+    for who, text in [("the body", body)] + [((c.get("user") or {}).get("login") or "a comment", c.get("body") or "") for c in comments]:
+        if re.search(r"^code:\s*no\s*$", text, re.M):
+            return who
+    return None
+
+
+def check_merged(project, body, comments, proof, repos_path=None):
+    """c: the proof sha is on a mapped ref (or, `code: no`, an existing path); returns reason or None."""
+    text = proof
+    if text is None:
+        last = list(comment_lines(comments, r"(?:done|proof):\s*(.+)$"))
+        text = last[-1].group(1) if last else ""
+    if no_code(body, comments):
+        return None if existing_path(text) else "code: no ticket needs an existing absolute path in its proof"
+    rows = load_repos(project, repos_path)
+    if not rows:
+        return "no repo mapping for project %s in dod-repos.tsv" % project
+    shas = SHA_RE.findall(text)
+    if not shas:
+        return "no done:/proof: sha"
+    unread = []
+    for repo, refs in rows:
+        try:
+            if any(is_ancestor(repo, s, refs) for s in shas):
+                return None
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            unread.append(str(e))
+    if unread:  # one repo could not be asked, so "not merged" is not proven
+        raise RuntimeError("; ".join(unread))
+    return "proof sha %s is not an ancestor of %s" % (shas[-1], "; ".join("%s %s" % (d, ",".join(r)) for d, r in rows))
+
+
+def fable_paused():
+    """True while the owner's pause of Fable for agents stands: Astra then does Fable's reviews."""
+    return os.path.exists(os.path.expanduser(os.environ.get("FABLE_PAUSE_FILE") or "~/.config/fleet/pauses/fable-owner-pause"))
+
+
+def check_review(body, labels, comments, reviewers=None):
+    """d: a `review: MERGE opus|fable <ref>` line, fable when critical; returns reason or None. With `reviewers`, only their lines count."""
+    who = {m.group(1).lower() for login, m in author_lines(comments, r"review:\s*MERGE\s+(opus|fable|astra)\s+\S+")
+           if reviewers is None or login in reviewers}
+    if not who & {"opus", "fable"}:
+        return "no `review: MERGE opus|fable <verdict>` comment"
+    crit = "critical" in labels or re.search(r"^critical:\s*yes\s*$", body, re.M)
+    if not crit or "fable" in who or ("astra" in who and fable_paused()):
+        return None
+    return "critical ticket needs `review: MERGE fable`" + (" or astra (Fable is paused)" if fable_paused() else "")
+
+
+def is_open_target(board, token, project, number):
+    """True when project#number is a real ticket that is not itself closed as a duplicate; 404 is False, any other error raises."""
+    if project not in board.PROJECTS:
+        return False
+    try:
+        board.get_issue(project, number, token)
+        comments = board.api("GET", "/repos/%s/%s/issues/%d/comments?limit=100" % (board.ORG, project, number), token=token)
+    except board.APIError as e:
+        if getattr(e, "code", None) == 404:
+            return False
+        raise RuntimeError("cannot read %s#%d: %s" % (project, number, e))
+    return not any(True for _ in comment_lines(comments, r"duplicate:\s*[a-z0-9-]+#\d+\b"))
+
+
+def exemption(project, issue, comments, body, labels, typ, exists):
+    """Return exemption output, or None when the full gate applies."""
+    if re.search(r"^ledger:", body, re.M):
+        return ["GATE EXEMPT ledger asks have their own gate"]
+    if typ == "question":
+        return ["GATE EXEMPT question tickets have no acceptance lines"]
+    if {"ledger/escalation", "ledger/refused"} & set(labels):
+        return ["GATE EXEMPT the ledger opens and closes its own tickets"]
+    for m in comment_lines(comments, r"duplicate:\s*([a-z0-9-]+)#(\d+)\b"):
+        target = (m.group(1), int(m.group(2)))
+        if target != (project, issue.get("number")) and exists and exists(*target):
+            return ["GATE EXEMPT duplicate of %s#%s" % m.groups()]
+    return None
+
+
+def evaluate(project, issue, comments, proof=None, repos_path=None, exists=None, reviewers=None):
+    """Return (exit code, output lines) for one ticket."""
+    body = issue.get("body") or ""
+    labels = [(l.get("name") if isinstance(l, dict) else str(l)) for l in issue.get("labels") or []]
+    typ = ticket_type(body, labels)
+    exempt = exemption(project, issue, comments, body, labels, typ, exists)
+    if exempt:
+        return 0, exempt
+    ids, why_a = check_ac("\n".join([body] + [c.get("body") or "" for c in comments]), typ)
+    results = [("a AC", why_a),
+               ("b EVIDENCE", check_evidence(ids, comments)),
+               ("c MERGED", check_merged(project, body, comments, proof, repos_path)),
+               ("d REVIEW", check_review(body, labels, comments, reviewers))]
+    if reviewers is not None:
+        results.extend([("e CLOSER", check_closer(comments, reviewers, proof)),
+                        ("f LIVE", check_live(body, comments, proof, reviewers))])
+    lines = [n + (" FAIL " + w if w else " PASS") for n, w in results]
+    if no_code(body, comments):  # shown to whoever reviews the close
+        lines[2] += " (no code, says %s)" % no_code(body, comments)
+    failed = any(w for _, w in results)
+    return (1 if failed else 0), lines + ["GATE FAIL" if failed else "GATE PASS"]
+
+
+def load_board():
+    """Load ./board as a module."""
+    loader = SourceFileLoader("board", os.path.join(HERE, "board"))
+    mod = module_from_spec(spec_from_loader("board", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def fetch_ticket(board, project, num):
+    """Fetch the issue and comments through the board API using the main project's token."""
+    token = board.read_token(board.SITE["main"])
+    issue = board.get_issue(project, int(num), token)
+    comments = board.api("GET", "/repos/%s/%s/issues/%s/comments?limit=100" % (board.ORG, project, num),
+                         token=token)
+    if not isinstance(comments, list):
+        raise ValueError("comments not a list")
+    return token, issue, comments
+
+
+def main(argv):
+    """CLI entry: require reviewer configuration, fetch the ticket and print the gate result."""
+    args, proof = argv[1:], None
+    if args[:1] == ["--proof"] and len(args) >= 2:
+        proof, args = args[1], args[2:]
+    if len(args) != 1 or "#" not in args[0] or not args[0].split("#", 1)[1].isdigit():
+        sys.stderr.write("usage: dod-gate [--proof TEXT] <project>#<n>\n")
+        return 2
+    project, num = args[0].split("#", 1)
+    try:
+        board = load_board()
+        reviewers = board.read_reviewers()
+    except (Exception, SystemExit) as e:
+        print("GATE ERROR reviewers: %s" % e)
+        return 2
+    try:
+        token, issue, comments = fetch_ticket(board, project, num)
+    except (Exception, SystemExit) as e:
+        print("GATE ERROR board unreadable: %s" % (getattr(e, "code", None) or e))
+        return 2
+    try:
+        code, lines = evaluate(project, issue, comments, proof, reviewers=reviewers,
+                               exists=lambda p, n: is_open_target(board, token, p, n))
+    except (Exception, SystemExit) as e:
+        print("GATE ERROR %s" % e)
+        return 2
+    print("\n".join(lines))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
